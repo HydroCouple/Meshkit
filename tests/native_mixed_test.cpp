@@ -184,11 +184,110 @@ void latticeSeeding()
     CHECK(latticeMesh(1.22 * 8, 0, 0).report.latticeSeeds == 0);
 }
 
+// The desktop's conduit strips (meshgenerator.cpp 2622-2720) on a 200 by 100 domain with a conduit
+// from (20, 50) to (180, 50) between two nodes: width 6, a target of 10 (12.2 under Legacy sizing,
+// scale 1.22), minimum 2. By the desktop's rules the strip stops one width short of each end and has
+// two quads across; the end nodes, 6 from the strip's ends, leave room 3 beside it, so stations
+// come every 148 / 50 along: 100 quads, the conduit on the middle row.
+JobRequest stripRequest(std::vector<Point2> extra = {}, std::vector<Path> extraPaths = {})
+{
+    JobRequest r;
+    r.points = {{0, 0}, {200, 0}, {200, 100}, {0, 100}, {20, 50}, {180, 50}};
+    r.points.insert(r.points.end(), extra.begin(), extra.end());
+    r.pointMarkers.assign(r.points.size(), 0);
+    r.pointMarkers[4] = r.pointMarkers[5] = 1;
+    r.paths = {{{0, 1, 2, 3}, PathKind::Outer}, {{4, 5}, PathKind::Line, 7, 3}};
+    r.paths.insert(r.paths.end(), extraPaths.begin(), extraPaths.end());
+    r.stripWidths.assign(r.paths.size(), 0);
+    r.stripWidths[1] = 6;
+    r.options.cells = CellPlan::AutomaticMixed;
+    r.options.maximumSize = 12.2;
+    r.options.minimumTarget = 2;
+    r.options.stripSizeScale = 1.22;
+    r.options.strictSizing = false;
+    return r;
+}
+const plan::PatchDecision *decision(const JobResult &r, const std::string &source)
+{
+    for (const auto &d : r.report.planning)
+        if (d.source == source)
+            return &d;
+    return nullptr;
+}
+void conduitStrips()
+{
+    auto result = runJob(stripRequest());
+    if (!result.report.complete())
+        throw std::runtime_error(result.report.code + ": " + result.report.message);
+    CHECK(validateMesh(result.mesh).complete() && result.report.constraintAuditPassed);
+    const auto *d = decision(result, "conduit:3");
+    CHECK(d && d->disposition == plan::PatchDisposition::Accepted && d->cells == 100);
+    CHECK(result.report.counts.quads == 100 && result.inputVertexToOutput.size() == 6);
+    // The conduit stays whole as marker-7 edges: the middle row and both plain ends, 160 long.
+    double length = 0;
+    for (const auto &e : result.mesh.edges)
+        if (e.marker == 7) {
+            const auto a = result.mesh.vertices[e.a], b = result.mesh.vertices[e.b];
+            CHECK(std::abs(a.y - 50) < 1e-9 && std::abs(b.y - 50) < 1e-9);
+            length += std::hypot(b.x - a.x, b.y - a.y);
+        }
+    CHECK(std::abs(length - 160) < 1e-9);
+    // The quads span x 26..174 and y 47..53.
+    for (const auto &c : result.mesh.cells)
+        if (c.count == 4)
+            for (int k = 0; k < 4; ++k) {
+                const auto v = result.mesh.vertices[c.vertices[k]];
+                CHECK(v.x > 26 - 1e-9 && v.x < 174 + 1e-9 && std::abs(v.y - 50) < 3 + 1e-9);
+            }
+    // Refusals keep the conduit a plain line: a line 2 away crowds it, a node inside, too short.
+    auto crowded = runJob(stripRequest({{40, 52}, {160, 52}}, {{{6, 7}, PathKind::Line}}));
+    CHECK(crowded.report.complete() && crowded.report.counts.quads == 0);
+    CHECK(decision(crowded, "conduit:3")->reason.find("crowds another constraint") != std::string::npos);
+    auto node = runJob(stripRequest({{100, 51}}));
+    CHECK(node.report.complete() && node.report.counts.quads == 0);
+    CHECK(decision(node, "conduit:3")->reason == "a node lies inside it");
+    auto inside = runJob(stripRequest({{90, 49.5}, {110, 49.5}}, {{{6, 7}, PathKind::Line}}));
+    CHECK(inside.report.complete() && decision(inside, "conduit:3")->reason == "another constraint lies inside it");
+    // Width 30, cut back 30: the target 10 (not the scaled 12.2) gives four quads across, and the
+    // room left by the end nodes 10 along: 40 quads.
+    auto wide = stripRequest();
+    wide.stripWidths[1] = 30;
+    auto wider = runJob(wide);
+    CHECK(wider.report.complete() && decision(wider, "conduit:3")->cells == 40);
+    auto shortLine = stripRequest();
+    shortLine.points[5] = {35, 50};
+    auto short_ = runJob(shortLine);
+    CHECK(short_.report.complete() && decision(short_, "conduit:3")->reason == "it is shorter than three widths");
+    // A turn of more than 45 degrees cuts the conduit into two runs, each with its own strip.
+    auto bent = stripRequest({{100, 50}});
+    bent.points[5] = {100, 95};
+    bent.points[4] = {20, 20};
+    bent.paths[1].vertices = {4, 6, 5};
+    bent.pointMarkers[6] = 0;
+    auto turned = runJob(bent);
+    CHECK(turned.report.complete());
+    int strips = 0;
+    for (const auto &e : turned.report.planning)
+        strips += e.source == "conduit:3";
+    CHECK(strips == 2);
+    // Widths: one per path, only on open lines, and quads allowed.
+    auto bad = stripRequest();
+    bad.stripWidths[0] = 6;
+    CHECK(runJob(bad).report.code == "strip_width");
+    bad = stripRequest();
+    bad.stripWidths.pop_back();
+    CHECK(runJob(bad).report.code == "strip_width");
+    bad = stripRequest();
+    bad.options.cells = CellPlan::Triangles;
+    CHECK(runJob(bad).report.code == "strip_width");
+}
+
 int main()
 {
     try {
         fieldGridBounds();
         latticeSeeding();
+        conduitStrips();
         auto r = request();
         r.quadRegions = {region(4, 4, 16, 16, 3)};
         auto result = runJob(r);

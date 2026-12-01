@@ -77,6 +77,7 @@ void applyOptions(meshkit::JobOptions& o, const val& options)
     o.coarseningReferenceSize = finiteOption(options, "coarseningReferenceSize", o.coarseningReferenceSize);
     o.terrainTolerance = finiteOption(options, "terrainTolerance", o.terrainTolerance);
     o.latticeSpacing = finiteOption(options, "latticeSpacing", o.latticeSpacing);
+    o.stripSizeScale = finiteOption(options, "stripSizeScale", o.stripSizeScale);
     o.smoothingPasses = intOption(options, "smoothingPasses", o.smoothingPasses, 0, 10);
     o.coarsenPasses = intOption(options, "coarsenPasses", o.coarsenPasses, 0, 10);
     o.sizingRepairPasses = intOption(options, "sizingRepairPasses", o.sizingRepairPasses, 0, 3);
@@ -317,6 +318,10 @@ val generate(val input)
         path.kind = static_cast<meshkit::PathKind>(boundedUnsigned(source["kind"], 3));
         path.marker = has(source, "marker") ? source["marker"].as<int>() : 0;
         if (has(source, "closed")) path.closed = source["closed"].as<bool>();
+        if (has(source, "stripWidth")) {
+            request.stripWidths.resize(pathCount, 0);
+            request.stripWidths[i] = finiteOption(source, "stripWidth", 0);
+        }
         const auto n = boundedUnsigned(indices["length"], remaining);
         remaining -= n;
         for (unsigned j = 0; j < n; ++j)

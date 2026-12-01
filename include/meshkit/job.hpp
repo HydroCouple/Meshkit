@@ -144,6 +144,12 @@ struct JobOptions {
      * from every constraint and vertex. Points where no size bound applies are not seeded.
      */
     double latticeSpacing = 0;
+    /**
+     * @brief The size bound divided by a conduit strip's target cell size, positive and finite;
+     * default 1. A caller whose size bound is a multiple of its target sizes (the browser's
+     * Legacy sizing passes 1.22) gives that multiple, so strips size their quads as the desktop.
+     */
+    double stripSizeScale = 1;
     Limits limits; ///< Resource caps of the job.
 };
 /**
@@ -192,6 +198,16 @@ struct JobRequest {
      * the domain. Rejected when options.cells is CellPlan::Triangles.
      */
     std::vector<plan::PatchMesh> fixedPatches;
+    /**
+     * @brief Conduit strip widths: empty, or one per path, finite and >= 0; positive only on an
+     * open PathKind::Line path, and not with CellPlan::Triangles. As the desktop generator, a
+     * line is cut into runs where it turns by more than 45 degrees, and each run gets a strip of
+     * quads that wide, the line on its middle row, stopping one, two or four widths short of the
+     * run's ends. A strip that does not fit (it crowds another constraint, holds a node or
+     * another constraint, leaves the domain, or fails the patch limits) is dropped and its run
+     * stays a constrained line. JobReport::planning lists every strip as "conduit:<path id>".
+     */
+    std::vector<double> stripWidths;
     /**
      * @brief Optional graded size field built from the source paths and marked points; its bound is
      * combined with Providers::maximumSize (smallest positive value). footprintBounds is forced on.

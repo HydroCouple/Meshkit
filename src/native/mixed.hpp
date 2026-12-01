@@ -93,6 +93,25 @@ struct PreparedPatches {
  * fixed patches (`fixed_patch`), result counts above the job limits (`planning_limit`), or
  * from work.
  */
+/// Acceptance limits of a fixed or planned patch: the job's angle, edge and size bounds, and its terrain
+/// certification when a terrain tolerance is set.
+inline plan::PatchLimits patchLimits(const JobRequest &r, const Providers &p,
+                                     const std::function<double(const Box2 &)> &maximumSize,
+                                     const std::function<double(const Box2 &)> &tolerance)
+{
+    plan::PatchLimits limits;
+    limits.minimumAngleDegrees = r.options.minimumAngleDegrees;
+    limits.minimumEdge = r.options.minimumEdge;
+    limits.maximumSize = maximumSize;
+    limits.cancelled = p.cancelled;
+    if (r.options.terrainTolerance > 0) {
+        limits.terrainTolerance = r.options.terrainTolerance;
+        limits.terrainToleranceForFootprint = tolerance;
+        limits.elevationAt = p.elevation;
+        limits.terrainBound = p.terrainBound;
+    }
+    return limits;
+}
 inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
                                       const std::function<double(const Box2 &)> &maximumSize,
                                       const std::function<double(const Box2 &)> &tolerance,
@@ -132,16 +151,7 @@ inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
     options.maximumPatchCells = r.options.maximumPatchCells;
     options.maximumWorkspaceBytes = r.options.limits.maxWorkspaceBytes;
     options.workBudget = r.options.limits.maxWork;
-    options.limits.minimumAngleDegrees = r.options.minimumAngleDegrees;
-    options.limits.minimumEdge = r.options.minimumEdge;
-    options.limits.maximumSize = maximumSize;
-    options.limits.cancelled = p.cancelled;
-    if (r.options.terrainTolerance > 0) {
-        options.limits.terrainTolerance = r.options.terrainTolerance;
-        options.limits.terrainToleranceForFootprint = tolerance;
-        options.limits.elevationAt = p.elevation;
-        options.limits.terrainBound = p.terrainBound;
-    }
+    options.limits = patchLimits(r, p, maximumSize, tolerance);
     if (r.options.automaticBlocks) {
         Box2 bounds;
         bool first = true;

@@ -2,7 +2,11 @@
 export interface MeshRequest {
   points: ArrayLike<number>;
   /** kind: 0 outer ring, 1 hole, 2 line (breakline; `closed` makes it a ring), 3 region ring. */
-  paths: {kind: 0 | 1 | 2 | 3; vertices: number[]; marker?: number; closed?: boolean}[];
+  /**
+   * Source paths (0 outer, 1 hole, 2 line, 3 region). `stripWidth` on an open line asks for the desktop's conduit strip
+   * of quads (needs `cells: "automaticMixed"`); the report's planning lists it as "conduit:<one-based path index>".
+   */
+  paths: {kind: 0 | 1 | 2 | 3; vertices: number[]; marker?: number; closed?: boolean; stripWidth?: number}[];
   /** Global upper bound on nominal cell size; 0 means none. */
   maximumSize: number;
   /** Elevation provider; without it vertices take `pointElevations` or `options.flatElevation`. */
@@ -54,6 +58,7 @@ export interface MeshRequest {
     coarseningReferenceSize?: number;
     terrainTolerance?: number;     // >= 0; positive enables terrain certification (raster required)
     latticeSpacing?: number;       // smallest hexagonal seeding lattice spacing, >= 0 (0 off)
+    stripSizeScale?: number;       // size bound ÷ a strip's target cell size, > 0 (1.22 under Legacy sizing)
     smoothingPasses?: number;      // 0..10
     coarsenPasses?: number;        // 0..10
     sizingRepairPasses?: number;   // 0..3, default 2

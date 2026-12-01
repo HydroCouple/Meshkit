@@ -182,3 +182,24 @@ test("Legacy terrain block sizes refine along a DEM step, without feature seeds,
   assert.equal(mesh.runJob({...square, sizeField: {...sizeField, terrainBlocks: {...blocks, tolerance: 0}}}).ok, false);
   assert.equal(mesh.runJob({...square, sizeField: {...sizeField, terrainBlocks: {...blocks, heights: heights.subarray(1)}}}).ok, false);
 });
+
+test("a conduit strip crosses the bridge: quads along the line, the line kept as marked edges, refusals", async () => {
+  const mesh = await create();
+  const request = {points: [0,0, 200,0, 200,100, 0,100, 20,50, 180,50], pointMarkers: [0,0,0,0,1,1],
+    paths: [{kind:0,vertices:[0,1,2,3]}, {kind:2,marker:7,vertices:[4,5],stripWidth:6}], maximumSize: 12.2,
+    options: {cells: "automaticMixed", minimumTarget: 2, stripSizeScale: 1.22, strictSizing: false}};
+  const strip = mesh.runJob(request);
+  assert.ok(strip.ok, strip.message);
+  assert.equal(strip.quads.length / 4, 100);
+  assert.deepEqual(strip.report.planning.map((d) => [d.source, d.disposition, d.cells]), [["conduit:2", "accepted", 100]]);
+  assert.equal(strip.sourceVertex.length, 6);
+  let length = 0;
+  for (let k = 0; k < strip.edgeMarkers.length; k++)
+    if (strip.edgeMarkers[k] === 7) {
+      const a = strip.edgeVertices[2 * k] * 3, b = strip.edgeVertices[2 * k + 1] * 3;
+      length += Math.hypot(strip.xyz[b] - strip.xyz[a], strip.xyz[b+1] - strip.xyz[a+1]);
+    }
+  assert.ok(Math.abs(length - 160) < 1e-9, length);
+  assert.equal(mesh.runJob({...request, options: {...request.options, cells: "triangles"}}).ok, false);
+  assert.equal(mesh.runJob({...request, paths: [{...request.paths[0], stripWidth: 6}, request.paths[1]]}).ok, false);
+});
