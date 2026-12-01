@@ -81,11 +81,11 @@ Paths
      - ``"line"``
      - ``"outer"`` bounds the domain (outer paths form a union), ``"hole"`` is
        subtracted from it, ``"region"`` and ``"line"`` force mesh edges along
-       themselves.
+       themselves; ``"terrain"`` does too but does not bound region labels.
    * - ``closed``
      - ``False``
-     - Outer, hole and region paths close implicitly; a line closes only when
-       this is true.
+     - Outer, hole and region paths close implicitly; a line or terrain path
+       closes only when this is true.
    * - ``marker``
      - ``0``
      - Integer carried with the path.

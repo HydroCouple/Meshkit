@@ -30,7 +30,11 @@ frame. `Path` connectivity indexes these points, starting at zero. An explicit
 outer domain is required. Outer domains form a union; holes are subtracted.
 Region and line paths constrain edges. Non-line paths close implicitly; line
 closure is explicit. Region seeds must be strictly inside a retained constrained
-component. Conflicting seeds fail. Source points outside the retained domain or
+component. `JobRequest::terrainLines` takes dense terrain break lines (for
+example from `extractTerrainLines` and `rankTerrainLines`); as the desktop
+generator, the job cuts them back from everything else, simplifies them and keeps
+the pieces that are long and clear enough as `Terrain` paths: constrained and
+delivered like lines, but they do not bound region components. Conflicting seeds fail. Source points outside the retained domain or
 inside a hole fail rather than disappearing silently. Dense raw terrain samples
 should be supplied through terrain providers, not declared as mandatory pins.
 

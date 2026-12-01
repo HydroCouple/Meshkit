@@ -21,10 +21,10 @@ constexpr Index missingIndex = ~Index(0);
 /**
  * @brief Role of a Path in a JobRequest or a delivered Mesh.
  *
- * runJob() closes Outer, Hole and Region rings implicitly; a Line stays open unless
- * Path::closed is set. runJob() and validateMesh() reject values above Region.
+ * runJob() closes Outer, Hole and Region rings implicitly; a Line or Terrain path stays open
+ * unless Path::closed is set. runJob() and validateMesh() reject values above Terrain.
  */
-enum class PathKind : std::uint8_t { Outer, Hole, Line, Region };
+enum class PathKind : std::uint8_t { Outer, Hole, Line, Region, Terrain };
 /// @var PathKind::Outer
 /// @brief Outer domain ring; the domain is the union of all outer rings minus the holes.
 /// @var PathKind::Hole
@@ -34,6 +34,11 @@ enum class PathKind : std::uint8_t { Outer, Hole, Line, Region };
 /// @var PathKind::Region
 /// @brief Closed constrained ring inside the domain; it separates region-label components
 ///        but does not add or remove domain area.
+/// @var PathKind::Terrain
+/// @brief Terrain break line (a curb, wall or bank): constrained and delivered like a Line, but
+///        alignment only, as the desktop generator's: it does not separate region-label
+///        components, seed the size field or enter the constraint audit. runJob() makes one per
+///        piece of JobRequest::terrainLines it keeps.
 
 /**
  * @brief Indexed polyline or ring: a source constraint of a JobRequest, or a delivered path of
@@ -58,8 +63,8 @@ struct Path {
      */
     std::int64_t id = 0;
     /**
-     * @brief Explicit closure of a Line path. Other kinds are closed implicitly, and runJob() sets
-     * this to true on every delivered path that is closed.
+     * @brief Explicit closure of a Line or Terrain path. Other kinds are closed implicitly, and
+     * runJob() sets this to true on every delivered path that is closed.
      */
     bool closed = false;
 };

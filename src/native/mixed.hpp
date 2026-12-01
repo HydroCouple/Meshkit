@@ -47,6 +47,14 @@ inline Coordinate coordinate(Point2 p)
     std::memcpy(&k.y, &y, 8);
     return k;
 }
+/**
+ * @brief Whether a path is a ring: Outer, Hole and Region paths always, Line and Terrain paths
+ * when Path::closed is set.
+ */
+inline bool closedPath(const Path &p)
+{
+    return p.closed || (p.kind != PathKind::Line && p.kind != PathKind::Terrain);
+}
 /** @brief Quad patches planned before triangulation, with the extra sources they need. */
 struct PreparedPatches {
     /// Fixed patches from the request, in order, then the planner's patches.
@@ -160,7 +168,7 @@ inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
             plan::Vector<Point2> line;
             for (auto i : path.vertices)
                 line.append(r.points[i]);
-            if (path.closed || path.kind != PathKind::Line)
+            if (closedPath(path))
                 line.append(line.first());
             blockers.append(line);
             if (path.kind == PathKind::Outer) {

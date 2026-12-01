@@ -108,7 +108,7 @@ class MeshResult:
 
         Each row has ``vertices`` (uint32 :class:`memoryview`), ``id`` (int),
         ``marker`` (int), ``closed`` (bool) and ``kind`` (``"outer"``, ``"hole"``,
-        ``"region"`` or ``"line"``).
+        ``"region"``, ``"terrain"`` or ``"line"``).
         """
     @property
     def labels(self) -> list[dict[str, Any]]:

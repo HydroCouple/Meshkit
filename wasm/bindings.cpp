@@ -3,13 +3,17 @@
 #include <meshkit/job.hpp>
 #include <meshkit/raster.hpp>
 #include <meshkit/terrainblocks.hpp>
+#include <meshkit/terrainlines.hpp>
 #include <memory>
 #include <meshkit/patch.hpp>
 #include <meshkit/regions.hpp>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -78,6 +82,7 @@ void applyOptions(meshkit::JobOptions& o, const val& options)
     o.terrainTolerance = finiteOption(options, "terrainTolerance", o.terrainTolerance);
     o.latticeSpacing = finiteOption(options, "latticeSpacing", o.latticeSpacing);
     o.stripSizeScale = finiteOption(options, "stripSizeScale", o.stripSizeScale);
+    o.minimumTerrainLineLength = finiteOption(options, "minimumTerrainLineLength", o.minimumTerrainLineLength);
     if (has(options, "terrainPolicy")) {
         // The desktop's tolerance rule: constant, or scaled with the footprint's target size.
         const val t = options["terrainPolicy"];
@@ -257,6 +262,9 @@ val reportObject(const meshkit::JobReport& r)
     out.set("latticeSeeds", static_cast<double>(r.latticeSeeds));
     out.set("stripsPlaced", static_cast<double>(r.stripsPlaced));
     out.set("stripsDropped", static_cast<double>(r.stripsDropped));
+    out.set("terrainLines", static_cast<double>(r.terrainLines));
+    out.set("terrainLinesKept", static_cast<double>(r.terrainLinesKept));
+    out.set("terrainLinesDropped", static_cast<double>(r.terrainLinesDropped));
     out.set("belowMinimum", static_cast<double>(r.belowMinimum));
     out.set("edgeConflicts", static_cast<double>(r.edgeConflicts));
     out.set("sizeConflicts", static_cast<double>(r.sizeConflicts));
@@ -313,6 +321,93 @@ meshkit::RasterData rasterOf(const val& raster)
     grid.ySpacing = raster["dy"].as<double>();
     grid.heights = emscripten::convertJSArrayToNumberVector<double>(raster["heights"]);
     return grid;
+}
+
+/// Polylines from an array of flat XY arrays (two or more pairs each).
+std::vector<std::vector<meshkit::Point2>> linesOf(const val& lines, const char* what)
+{
+    std::vector<std::vector<meshkit::Point2>> out;
+    const auto n = boundedUnsigned(lines["length"], 4000000);
+    out.reserve(n);
+    for (unsigned i = 0; i < n; ++i) out.push_back(pointsOf(lines[i], 2, what));
+    return out;
+}
+
+/// Polylines as an array of flat XY Float64Arrays.
+val linesObject(const std::vector<std::vector<meshkit::Point2>>& lines)
+{
+    val out = val::array();
+    for (const auto& line : lines) {
+        std::vector<double> xy;
+        xy.reserve(2 * line.size());
+        for (const auto& p : line) xy.insert(xy.end(), {p.x(), p.y()});
+        out.call<void>("push", copyArray(xy));
+    }
+    return out;
+}
+
+/// The desktop's TerrainErrorField::sampleAt on a node grid (nodes are its pixel centers, rows
+/// counted from the top as its north-up window): bilinear between nodes; the outer node's value
+/// held up to one spacing beyond it (the outer half pixel and half a pixel past the extent); NaN
+/// farther out or when any of the four supporting nodes, even one with zero weight, is unknown.
+double sampleGrid(const meshkit::RasterData& g, double x, double y)
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const int width = int(g.columns), height = int(g.rows);
+    const double cf = (x - g.origin.x()) / g.xSpacing, rf = (height - 1) - (y - g.origin.y()) / g.ySpacing;
+    if (!(cf >= -1 && rf >= -1 && cf < width && rf < height)) return nan;
+    const double fc = std::floor(cf), fr = std::floor(rf);
+    const int c0 = std::max(0, int(fc)), r0 = std::max(0, int(fr));
+    const int c1 = std::min(c0 + 1, width - 1), r1 = std::min(r0 + 1, height - 1);
+    const double dx = fc < 0 || c0 == c1 ? 0 : cf - fc, dy = fr < 0 || r0 == r1 ? 0 : rf - fr;
+    double z[4];
+    int i = 0;
+    for (int r : {r0, r1})
+        for (int c : {c0, c1}) z[i++] = g.heights[std::size_t(height - 1 - r) * width + c];
+    for (double v : z)
+        if (!std::isfinite(v)) return nan;
+    return (z[0] * (1 - dx) + z[1] * dx) * (1 - dy) + (z[2] * (1 - dx) + z[3] * dx) * dy;
+}
+
+/// The desktop's terrain break-line detector on a node grid: {grid, tolerance, lowRatio?, minPixels?}.
+val extractLines(val input)
+{
+    try {
+        meshkit::TerrainLineOptions o;
+        o.tolerance = finiteOption(input, "tolerance", 0);
+        o.lowRatio = finiteOption(input, "lowRatio", o.lowRatio);
+        o.minPixels = intOption(input, "minPixels", o.minPixels, 0, 1 << 30);
+        std::vector<std::vector<meshkit::Point2>> lines;
+        if (!meshkit::extractTerrainLines(rasterOf(input["grid"]), o, lines))
+            return failureObject("Terrain lines need a valid grid and a positive tolerance");
+        val out = val::object();
+        out.set("ok", true);
+        out.set("lines", linesObject(lines));
+        return out;
+    } catch (const std::exception& e) { return failureObject(e.what()); }
+}
+
+/// The desktop's break-line ranking, sampling the grid as its terrain reference: {lines, grid, offset, maxKeep}.
+val rankLines(val input)
+{
+    try {
+        const auto lines = linesOf(input["lines"], "A terrain line");
+        const auto grid = rasterOf(input["grid"]);
+        if (!grid.columns || !grid.rows || !std::isfinite(grid.origin.x()) || !std::isfinite(grid.origin.y()) ||
+            !(grid.xSpacing > 0) || !(grid.ySpacing > 0) || !std::isfinite(grid.xSpacing) || !std::isfinite(grid.ySpacing))
+            return failureObject("Ranking needs a grid with finite origin and positive spacing");
+        const double offset = finiteOption(input, "offset", 0);
+        const int maxKeep = intOption(input, "maxKeep", 0, 0, std::numeric_limits<int>::max());
+        meshkit::TerrainLineRanking ranking;
+        const auto kept = meshkit::rankTerrainLines(
+            lines, [&grid](double x, double y) { return sampleGrid(grid, x, y); }, offset, maxKeep, &ranking);
+        val out = val::object();
+        out.set("ok", true);
+        out.set("lines", linesObject(kept));
+        out.set("kept", static_cast<double>(ranking.kept));
+        out.set("smallestStep", ranking.smallestStep);
+        return out;
+    } catch (const std::exception& e) { return failureObject(e.what()); }
 }
 
 val generate(val input)
@@ -393,6 +488,9 @@ val generate(val input)
         const auto n = boundedUnsigned(patches["length"], 100000);
         for (unsigned i = 0; i < n; ++i) request.fixedPatches.push_back(patchOf(patches[i]));
     }
+    // Terrain break lines (extractTerrainLines / rankTerrainLines): the job keeps what clears the
+    // other constraints as alignment-only edges.
+    if (has(input, "terrainLines")) request.terrainLines = linesOf(input["terrainLines"], "A terrain line");
     if (has(input, "metadata")) {
         const val m = input["metadata"];
         request.metadata.horizontalMetresPerUnit = finiteOption(m, "horizontalMetresPerUnit", 1);
@@ -463,7 +561,7 @@ val generate(val input)
     out.set("report", reportObject(job.report));
     if (!job.report.complete()) return out;
     std::vector<double> xyz, vertexIds;
-    std::vector<meshkit::Index> triangles, quads, edges;
+    std::vector<meshkit::Index> triangles, quads, edges, terrainEdges;
     std::vector<std::int32_t> markers, triangleRegion, quadRegion;
     for (const auto& p : job.mesh.vertices) xyz.insert(xyz.end(), {p.x, p.y, p.z});
     for (const auto& c : job.mesh.cells) {
@@ -475,7 +573,21 @@ val generate(val input)
             triangleRegion.push_back(c.region);
         }
     }
+    // Terrain lines' edges come apart, as the desktop leaves them out of its boundary edges:
+    // edgeVertices stay the region barriers and boundary edges.
+    auto key = [](meshkit::Index a, meshkit::Index b) {
+        return std::uint64_t(std::min(a, b)) << 32 | std::max(a, b);
+    };
+    std::unordered_set<std::uint64_t> terrainKeys;
+    for (const auto& path : job.mesh.paths)
+        if (path.kind == meshkit::PathKind::Terrain)
+            for (std::size_t k = 0; k + 1 < path.vertices.size() + (path.closed ? 1 : 0); ++k)
+                terrainKeys.insert(key(path.vertices[k], path.vertices[(k + 1) % path.vertices.size()]));
     for (const auto& edge : job.mesh.edges) {
+        if (terrainKeys.count(key(edge.a, edge.b))) {
+            terrainEdges.insert(terrainEdges.end(), {edge.a, edge.b});
+            continue;
+        }
         edges.insert(edges.end(), {edge.a, edge.b});
         markers.push_back(edge.marker);
     }
@@ -487,6 +599,7 @@ val generate(val input)
     out.set("quadRegion", copyArray(quadRegion));
     out.set("edgeVertices", copyArray(edges));
     out.set("edgeMarkers", copyArray(markers));
+    out.set("terrainEdgeVertices", copyArray(terrainEdges));
     out.set("vertexMarkers", copyArray(job.mesh.vertexMarkers));
     out.set("vertexIds", copyArray(vertexIds));
     out.set("sourceVertex", copyArray(job.inputVertexToOutput));
@@ -518,4 +631,6 @@ EMSCRIPTEN_BINDINGS(meshkit_browser)
     emscripten::function("runJob", &run);
     emscripten::function("makeSweptPatch", &sweptPatch);
     emscripten::function("makeBankPairPatch", &bankPairPatch);
+    emscripten::function("extractTerrainLines", &extractLines);
+    emscripten::function("rankTerrainLines", &rankLines);
 }

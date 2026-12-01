@@ -220,3 +220,66 @@ test("the terrain tolerance rule crosses the bridge: scaled with the target size
   assert.equal(mesh.runJob({...request, options: {...request.options, terrainPolicy: {mode: "sideways"}}}).ok, false);
   assert.equal(mesh.runJob({...request, options: {...request.options, terrainPolicy: {mode: "targetSize", minimumTolerance: 2, maximumTolerance: 1}}}).ok, false);
 });
+
+test("terrain break lines: extracted from a grid, ranked by step, sampled as the desktop's reference", async () => {
+  const mesh = await create();
+  // A raised 20 by 20 block on 1 m nodes gives one closed loop around it; no tolerance is refused.
+  const block = new Float64Array(41 * 41).map((_, k) => {
+    const i = k % 41, j = Math.floor(k / 41);
+    return i >= 10 && i < 30 && j >= 10 && j < 30 ? 1 : 0;
+  });
+  const blockGrid = {columns: 41, rows: 41, x: 0, y: 0, dx: 1, dy: 1, heights: block};
+  const loop = mesh.extractTerrainLines({grid: blockGrid, tolerance: 0.5});
+  assert.ok(loop.ok, loop.message);
+  assert.equal(loop.lines.length, 1);
+  const l = loop.lines[0];
+  assert.ok(l.length >= 16 && l[0] === l[l.length - 2] && l[1] === l[l.length - 1], "a closed loop");
+  assert.equal(mesh.extractTerrainLines({grid: blockGrid, tolerance: 0}).ok, false);
+  // Unit steps at x = 19.5 and 39.5 (41 by 21 nodes): sampled 1 to either side, the line on the first scores 16 over
+  // 16 m; flat lines score 0. At the grid's edge the outer node's value holds for one spacing: a line at x = 40 sampled
+  // 0.75 away compares 1.25 with the held 2 (0.75 per meter, 12); 1.25 away its outer sample is unknown and it scores 0.
+  const steps = new Float64Array(41 * 21).map((_, k) => (k % 41 >= 20 ? 1 : 0) + (k % 41 >= 40 ? 1 : 0));
+  const grid = {columns: 41, rows: 21, x: 0, y: 0, dx: 1, dy: 1, heights: steps};
+  const vertical = (x) => [x, 2, x, 18];
+  const ranked = mesh.rankTerrainLines({lines: [vertical(5), vertical(19.5), vertical(30)], grid, offset: 1, maxKeep: 1});
+  assert.ok(ranked.ok, ranked.message);
+  assert.deepEqual([ranked.kept, ranked.smallestStep, [...ranked.lines[0]]], [1, 16, vertical(19.5)]);
+  const edge = mesh.rankTerrainLines({lines: [vertical(10), vertical(40)], grid, offset: 0.75, maxKeep: 1});
+  assert.ok(edge.ok && edge.kept === 1 && Math.abs(edge.smallestStep - 12) < 1e-9, JSON.stringify(edge));
+  assert.deepEqual([...edge.lines[0]], vertical(40));
+  const beyond = mesh.rankTerrainLines({lines: [vertical(10), vertical(40)], grid, offset: 1.25, maxKeep: 1});
+  assert.ok(beyond.ok && beyond.kept === 0 && beyond.lines.length === 0, JSON.stringify(beyond));
+  // Rows run south to north: a step at y = 9.5 scores 16 on a line along it, not on one at y = 15.
+  const rows = new Float64Array(21 * 21).map((_, k) => (Math.floor(k / 21) >= 10 ? 1 : 0));
+  const across = mesh.rankTerrainLines({lines: [[2, 15, 18, 15], [2, 9.5, 18, 9.5]], grid: {...grid, columns: 21, heights: rows}, offset: 1, maxKeep: 1});
+  assert.deepEqual([across.kept, across.smallestStep, [...across.lines[0]]], [1, 16, [2, 9.5, 18, 9.5]]);
+  assert.equal(mesh.rankTerrainLines({lines: [vertical(5)], grid: {...grid, dx: 0}, offset: 1, maxKeep: 1}).ok, false);
+});
+
+test("terrain lines cross the bridge: kept as alignment-only edges that do not bound regions", async () => {
+  const mesh = await create();
+  const block = new Float64Array(41 * 41).map((_, k) => {
+    const i = k % 41, j = Math.floor(k / 41);
+    return i >= 10 && i < 30 && j >= 10 && j < 30 ? 1 : 0;
+  });
+  const {lines} = mesh.extractTerrainLines({grid: {columns: 41, rows: 41, x: 0, y: 0, dx: 1, dy: 1, heights: block}, tolerance: 0.5});
+  const square = {points: [0,0, 40,0, 40,40, 0,40], paths: [{kind:0,vertices:[0,1,2,3]}], maximumSize: 4,
+    regions: [{x: 2, y: 2, region: 5}], options: {minimumTarget: 1, strictSizing: false}};
+  const result = mesh.runJob({...square, terrainLines: lines});
+  assert.ok(result.ok, result.message);
+  assert.deepEqual([result.report.terrainLines, result.report.terrainLinesKept, result.report.terrainLinesDropped], [1, 1, 0]);
+  assert.ok(result.terrainEdgeVertices.length >= 8, "the loop is delivered as edges");
+  assert.ok(result.triangleRegion.every((r) => r === 5), "the seed outside the loop tags the cells inside it too");
+  const key = (a, b) => Math.min(a, b) + "," + Math.max(a, b);
+  const terrain = new Set();
+  for (let i = 0; i < result.terrainEdgeVertices.length; i += 2) terrain.add(key(result.terrainEdgeVertices[i], result.terrainEdgeVertices[i + 1]));
+  for (let i = 0; i < result.edgeVertices.length; i += 2) assert.ok(!terrain.has(key(result.edgeVertices[i], result.edgeVertices[i + 1])));
+  // The same loop as a closed line is a barrier: the inside keeps region 0.
+  const ring = lines[0].slice(0, -2), n = ring.length / 2;
+  const barrier = mesh.runJob({...square, points: [...square.points, ...ring],
+    paths: [...square.paths, {kind: 2, closed: true, vertices: Array.from({length: n}, (_, k) => 4 + k)}]});
+  assert.ok(barrier.ok, barrier.message);
+  assert.ok(barrier.triangleRegion.some((r) => r === 0));
+  assert.equal(barrier.terrainEdgeVertices.length, 0);
+  assert.equal(mesh.runJob({...square, terrainLines: lines, options: {minimumTerrainLineLength: -1}}).ok, false);
+});

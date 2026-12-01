@@ -103,7 +103,7 @@ OperationReport validateMesh(const Mesh &mesh, const Limits &limits,
         std::uint64_t pathRecords = 0;
         for (const auto &path : mesh.paths) {
             work.tick();
-            if (int(path.kind) > int(PathKind::Region))
+            if (int(path.kind) > int(PathKind::Terrain))
                 fail("path_kind", "Unknown path kind.");
             if (path.vertices.size() < 2)
                 fail("path_geometry", "Path needs at least two vertices.");

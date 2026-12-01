@@ -336,6 +336,45 @@ bool endClearOf(const std::vector<Station> &piece, const std::vector<Point2> &ou
     }
     return true;
 }
+// The desktop's Steiner points: points on no path, or with a marker.
+std::vector<Point2> nodesOf(const JobRequest &r)
+{
+    std::vector<bool> onPath(r.points.size(), false);
+    for (const auto &path : r.paths)
+        for (auto v : path.vertices)
+            onPath[v] = true;
+    std::vector<Point2> nodes;
+    for (std::size_t i = 0; i < r.points.size(); ++i)
+        if (!onPath[i] || (!r.pointMarkers.empty() && r.pointMarkers[i]))
+            nodes.push_back(r.points[i]);
+    return nodes;
+}
+// The desktop's floor size hMin, shared by the conduit strips and the terrain lines: the minimum
+// target, else a quarter of the smallest target size (the size bound / stripSizeScale) at a
+// constraint vertex or node (at most 20 000 sampled), else of maximumSize / stripSizeScale, else 1.
+double floorSize(const JobRequest &r, const std::vector<Point2> &nodes,
+                 const std::function<double(const Box2 &)> &maximumSize)
+{
+    const auto &o = r.options;
+    if (o.minimumTarget > 0)
+        return o.minimumTarget;
+    auto hAt = [&](Point2 q) {
+        const double h = maximumSize({q, q});
+        return h > 0 ? h / o.stripSizeScale : 0.;
+    };
+    double hs = std::numeric_limits<double>::infinity();
+    int sampled = 0;
+    for (const auto &path : r.paths)
+        for (auto v : path.vertices)
+            if (sampled++ <= 20000 && hAt(r.points[v]) > 0)
+                hs = std::min(hs, hAt(r.points[v]));
+    for (auto q : nodes)
+        if (hAt(q) > 0)
+            hs = std::min(hs, hAt(q));
+    if (!std::isfinite(hs))
+        hs = o.maximumSize > 0 ? o.maximumSize / o.stripSizeScale : 1;
+    return .25 * hs;
+}
 struct PlacedStrips {
     JobRequest request; // The caller's, strip runs replaced by their plain ends.
     std::vector<plan::PatchDecision> decisions;
@@ -344,6 +383,7 @@ struct PlacedStrips {
 };
 PlacedStrips placeConduitStrips(const JobRequest &r,
                                 const std::function<double(const Box2 &)> &maximumSize,
+                                const std::vector<Point2> &nodes, double hMin,
                                 const plan::PatchLimits &limits,
                                 const std::set<std::size_t> &leaked, Work &work)
 {
@@ -364,31 +404,6 @@ PlacedStrips placeConduitStrips(const JobRequest &r,
         const double h = maximumSize({{x, y}, {x, y}});
         return h > 0 ? h / scale : 0.;
     };
-    std::vector<bool> onPath(r.points.size(), false);
-    for (const auto &path : r.paths)
-        for (auto v : path.vertices)
-            onPath[v] = true;
-    std::vector<Point2> nodes;
-    for (std::size_t i = 0; i < r.points.size(); ++i)
-        if (!onPath[i] || (!r.pointMarkers.empty() && r.pointMarkers[i]))
-            nodes.push_back(r.points[i]);
-    // The floor: the minimum target, else a quarter of the smallest size at a constraint vertex
-    // or node (at most 20 000 sampled).
-    double hMin = o.minimumTarget;
-    if (!(hMin > 0)) {
-        double hs = std::numeric_limits<double>::infinity();
-        int sampled = 0;
-        for (const auto &path : r.paths)
-            for (auto v : path.vertices)
-                if (sampled++ <= 20000 && hAt(r.points[v].x(), r.points[v].y()) > 0)
-                    hs = std::min(hs, hAt(r.points[v].x(), r.points[v].y()));
-        for (auto q : nodes)
-            if (hAt(q.x(), q.y()) > 0)
-                hs = std::min(hs, hAt(q.x(), q.y()));
-        if (!std::isfinite(hs))
-            hs = o.maximumSize > 0 ? o.maximumSize / scale : 1;
-        hMin = .25 * hs;
-    }
     auto hClamped = [&](double x, double y) {
         const double h = hAt(x, y);
         return h > 0 ? std::max(h, hMin) : h;
@@ -439,7 +454,7 @@ PlacedStrips placeConduitStrips(const JobRequest &r,
         std::vector<Point2> line;
         for (auto v : r.paths[i].vertices)
             line.push_back(r.points[v]);
-        addPath(line, r.paths[i].kind != PathKind::Line || r.paths[i].closed, int(i));
+        addPath(line, closedPath(r.paths[i]), int(i));
     }
     for (std::size_t k = 0; k < runs.size(); ++k) {
         std::vector<Point2> line;
@@ -505,38 +520,38 @@ PlacedStrips placeConduitStrips(const JobRequest &r,
         const int owner = runOwner + int(ri);
         plan::PatchMesh pm;
         plan::SweptPatch sp;
-        std::vector<Point2> outline, centre;
+        std::vector<Point2> outline, center;
         double cut = 0;
         std::string err = "it is shorter than three widths";
         for (const double c : {w, 2 * w, 4 * w}) {
             if (!(L - 2 * c >= w))
                 break;
-            centre.clear();
+            center.clear();
             for (const auto &s : subPolyline(run.stations, c, L - c))
-                centre.push_back(s.p);
-            const Point2 mid = centre[centre.size() / 2];
+                center.push_back(s.p);
+            const Point2 mid = center[center.size() / 2];
             const double requested = hClamped(mid.x(), mid.y()),
                          hMid = requested > 0 ? requested : std::max(hMin, w);
             // Clearance: the distance from the centerline to the nearest other constraint,
             // searched out to min(hMid, 2w) + w / 2, at quarter steps.
             const double reach = std::min(hMid, 2 * w) + .5 * w;
             double d2 = reach * reach;
-            for (std::size_t k = 0; k + 1 < centre.size(); ++k)
+            for (std::size_t k = 0; k + 1 < center.size(); ++k)
                 for (int f = 0; f <= 4; ++f)
                     d2 = std::min(d2, polyGrid.nearest2(
-                                          centre[k] + (centre[k + 1] - centre[k]) * (f / 4.),
+                                          center[k] + (center[k + 1] - center[k]) * (f / 4.),
                                           reach, owner));
             const double room = std::sqrt(d2) - .5 * w;
             // The smallest size along the centerline (quarter steps and its end).
             double hOn = std::numeric_limits<double>::infinity();
-            for (std::size_t k = 0; k + 1 < centre.size(); ++k)
+            for (std::size_t k = 0; k + 1 < center.size(); ++k)
                 for (int f = 0; f < 4; ++f) {
-                    const Point2 q = centre[k] + (centre[k + 1] - centre[k]) * (f / 4.);
+                    const Point2 q = center[k] + (center[k + 1] - center[k]) * (f / 4.);
                     if (hClamped(q.x(), q.y()) > 0)
                         hOn = std::min(hOn, hClamped(q.x(), q.y()));
                 }
-            if (hClamped(centre.back().x(), centre.back().y()) > 0)
-                hOn = std::min(hOn, hClamped(centre.back().x(), centre.back().y()));
+            if (hClamped(center.back().x(), center.back().y()) > 0)
+                hOn = std::min(hOn, hClamped(center.back().x(), center.back().y()));
             if (!std::isfinite(hOn))
                 hOn = hMin;
             const double hLine = std::max(std::min(hOn, std::max(room, hMin)), 1e-12);
@@ -546,7 +561,7 @@ PlacedStrips placeConduitStrips(const JobRequest &r,
             sp.across = std::max(2, 2 * int(std::lround(w / (2 * hMid))));
             sp.across = std::max(sp.across, 2 * int(std::ceil(w / (4 * hLine))));
             sp.along = std::min(hLine, 2 * w / sp.across);
-            for (auto q : resampleMinLength(centre, .5 * sp.along, .05 * w))
+            for (auto q : resampleMinLength(center, .5 * sp.along, .05 * w))
                 sp.centreline.append(q);
             plan::Text error;
             pm = plan::makeSweptPatch(sp, &error);
@@ -559,7 +574,7 @@ PlacedStrips placeConduitStrips(const JobRequest &r,
                 err = misfit(outline, owner);
             if (err.empty())
                 for (const auto &piece : {subPolyline(run.stations, 0, c), subPolyline(run.stations, L - c, L)})
-                    if (!endClearOf(piece, outline, centre.front(), centre.back(), hMin)) {
+                    if (!endClearOf(piece, outline, center.front(), center.back(), hMin)) {
                         err = "its end bends back across the strip";
                         break;
                     }
@@ -642,11 +657,376 @@ PlacedStrips placeConduitStrips(const JobRequest &r,
     }
     return out;
 }
+// ── Terrain break lines: the desktop generator's (meshgenerator.cpp 1064-1322, 2004-2036 and
+// 2722-2856) ──
+double lengthOf(const std::vector<Point2> &pts)
+{
+    double l = 0;
+    for (std::size_t k = 1; k < pts.size(); ++k)
+        l += std::hypot(pts[k].x() - pts[k - 1].x(), pts[k].y() - pts[k - 1].y());
+    return l;
+}
+// pslg::simplifyPolyline: Douglas-Peucker by distance to the chord's line, ends kept. The ranges
+// are visited from an explicit stack; the kept points do not depend on the order.
+std::vector<Point2> simplifyPolyline(const std::vector<Point2> &pts, double epsilon)
+{
+    if (epsilon <= 0 || pts.size() <= 2)
+        return pts;
+    const double eps2 = epsilon * epsilon;
+    std::vector<char> keep(pts.size(), 0);
+    keep.front() = keep.back() = 1;
+    std::vector<std::pair<int, int>> ranges{{0, int(pts.size()) - 1}};
+    while (!ranges.empty()) {
+        const auto [start, end] = ranges.back();
+        ranges.pop_back();
+        if (end <= start + 1)
+            continue;
+        const Point2 a = pts[start], b = pts[end];
+        const double dx = b.x() - a.x(), dy = b.y() - a.y(), len2 = dx * dx + dy * dy;
+        double maxD2 = 0;
+        int maxI = start;
+        for (int i = start + 1; i < end; ++i) {
+            double d2;
+            if (len2 < 1e-20) {
+                const double ex = pts[i].x() - a.x(), ey = pts[i].y() - a.y();
+                d2 = ex * ex + ey * ey;
+            } else {
+                const double t = ((pts[i].x() - a.x()) * dx + (pts[i].y() - a.y()) * dy) / len2;
+                const double px = a.x() + t * dx - pts[i].x(), py = a.y() + t * dy - pts[i].y();
+                d2 = px * px + py * py;
+            }
+            if (d2 > maxD2) {
+                maxD2 = d2;
+                maxI = i;
+            }
+        }
+        if (maxD2 > eps2) {
+            keep[maxI] = 1;
+            ranges.push_back({start, maxI});
+            ranges.push_back({maxI, end});
+        }
+    }
+    std::vector<Point2> out;
+    for (std::size_t i = 0; i < pts.size(); ++i)
+        if (keep[i])
+            out.push_back(pts[i]);
+    return out;
+}
+// pslg::simplifyRing: the ring (closing point repeated) simplified as the open sequence.
+std::vector<Point2> simplifyRing(const std::vector<Point2> &ring, double epsilon)
+{
+    if (epsilon <= 0 || ring.size() < 4)
+        return ring;
+    const bool closed = ring.front() == ring.back();
+    const std::vector<Point2> open(ring.begin(), ring.end() - (closed ? 1 : 0));
+    if (open.size() < 3)
+        return ring;
+    auto out = simplifyPolyline(open, epsilon);
+    if (out.size() < 3)
+        return ring;
+    if (closed)
+        out.push_back(out.front());
+    return out;
+}
+// pslg::resampleRingMinLength: resampleMinLength over the open sequence, then a seam shorter
+// than minLen loses its last point when the point stays within maxDeviation of the new seam.
+std::vector<Point2> resampleRingMinLength(const std::vector<Point2> &ring, double minLen,
+                                          double maxDeviation)
+{
+    if (minLen <= 0 || ring.size() < 4)
+        return ring;
+    const bool closed = ring.front() == ring.back();
+    const std::vector<Point2> open(ring.begin(), ring.end() - (closed ? 1 : 0));
+    if (open.size() < 3)
+        return ring;
+    auto out = resampleMinLength(open, minLen, maxDeviation);
+    if (out.size() < 3)
+        return ring;
+    const double dx = out.front().x() - out.back().x(), dy = out.front().y() - out.back().y();
+    if (dx * dx + dy * dy < minLen * minLen && out.size() > 3 &&
+        std::sqrt(distance2(out.back(), out[out.size() - 2], out.front())) <=
+            std::max(maxDeviation, 0.))
+        out.pop_back();
+    if (closed)
+        out.push_back(out.front());
+    return out;
+}
+// polylineSelfNear: two nonadjacent segments within r (a ring's last and first are adjacent).
+bool selfNear(const std::vector<Point2> &pts, bool closed, double r, Work &work)
+{
+    const int n = int(pts.size()), edges = closed ? n : n - 1;
+    if (edges < 3)
+        return false;
+    for (int i = 0; i < edges; ++i) {
+        work.tick(edges);
+        for (int j = i + 2; j < edges; ++j) {
+            if (closed && i == 0 && j == edges - 1)
+                continue;
+            const Point2 a = pts[i], b = pts[(i + 1) % n], c = pts[j], d = pts[(j + 1) % n];
+            if (std::max(a.x(), b.x()) + r < std::min(c.x(), d.x()) ||
+                std::max(c.x(), d.x()) + r < std::min(a.x(), b.x()) ||
+                std::max(a.y(), b.y()) + r < std::min(c.y(), d.y()) ||
+                std::max(c.y(), d.y()) + r < std::min(a.y(), b.y()))
+                continue;
+            if (segmentDistance2(a, b, c, d) < r * r)
+                return true;
+        }
+    }
+    return false;
+}
+struct TerrainPiece {
+    std::vector<Point2> points; // A ring's first point is not repeated.
+    bool closed = false;
+};
+// prepareTerrainLines: r.terrainLines, longest first, cut back to the points at least
+// D = hMin + 2s + 2dev from r's paths, quad region rings, the patches' boundaries, nodes and the
+// pieces already kept (s the line's largest spacing, dev = max(hMin / 4, 0.75 s)) and, with
+// patchClearance, three quarters of an edge from each patch boundary edge (the desktop's strip
+// edges, of every strip and patch; its preview leaves them out); runs starting outside the domain
+// or inside a patch are dropped; then simplified within dev, points closer than hMin dropped,
+// split where they fold back, and kept when at least minimumTerrainLineLength (else 4 hMin) long
+// and hMin / 4 clear of everything and of themselves. keptLines receives the number of lines with
+// a piece.
+std::vector<TerrainPiece> prepareTerrainLines(const JobRequest &r,
+                                              const std::vector<plan::PatchMesh> &patches,
+                                              const std::vector<Point2> &nodes, double hMin,
+                                              bool patchClearance, Work &work,
+                                              std::size_t *keptLines = nullptr)
+{
+    std::vector<TerrainPiece> out;
+    const auto &lines = r.terrainLines;
+    if (keptLines)
+        *keptLines = 0;
+    if (lines.empty() || !(hMin > 0))
+        return out;
+    // Spacing per line: one sparse line must not widen every other line's cut-back.
+    std::vector<double> lineSeg(lines.size(), 0.);
+    for (std::size_t i = 0; i < lines.size(); ++i)
+        for (std::size_t k = 1; k < lines[i].size(); ++k) {
+            work.tick();
+            const double d = std::hypot(lines[i][k].x() - lines[i][k - 1].x(),
+                                        lines[i][k].y() - lines[i][k - 1].y());
+            if (std::isfinite(d))
+                lineSeg[i] = std::max(lineSeg[i], d);
+        }
+    auto sorted = lineSeg;
+    std::sort(sorted.begin(), sorted.end());
+    const double typical = sorted[sorted.size() / 2] > 0 ? sorted[sorted.size() / 2] : hMin;
+    const double minLen = r.options.minimumTerrainLineLength > 0
+                              ? r.options.minimumTerrainLineLength
+                              : 4 * hMin;
+    const double clear = .25 * hMin;
+    // Owner 0 for every obstacle; -1 ignores none.
+    Bins grid(hMin + 2 * typical + 2 * std::max(.25 * hMin, .75 * typical));
+    auto addLine = [&](const std::vector<Point2> &line, bool closed) {
+        for (std::size_t k = 0; k + 1 < line.size() + (closed ? 1 : 0); ++k)
+            grid.add(line[k], line[(k + 1) % line.size()], 0);
+    };
+    for (const auto &path : r.paths) {
+        std::vector<Point2> line;
+        for (auto v : path.vertices)
+            line.push_back(r.points[v]);
+        addLine(line, closedPath(path));
+    }
+    for (const auto &region : r.quadRegions) {
+        if (region.isBackground || region.automaticCandidate || region.ring.size() < 3)
+            continue;
+        addLine({region.ring.begin(), region.ring.end()}, true);
+        for (const auto &hole : region.holes)
+            addLine({hole.begin(), hole.end()}, true);
+    }
+    struct ClearEdge {
+        Point2 a, b;
+        double clear;
+    };
+    std::vector<ClearEdge> stripEdges;
+    std::vector<std::vector<Point2>> patchRings;
+    std::vector<Box2> patchBoxes;
+    for (const auto &patch : patches) {
+        for (const auto &seg : patch.boundarySegments) {
+            if (seg.first < 0 || seg.first >= int(patch.xy.size()) || seg.second < 0 ||
+                seg.second >= int(patch.xy.size()))
+                continue;
+            const Point2 a = patch.xy[seg.first], b = patch.xy[seg.second];
+            grid.add(a, b, 0);
+            if (patchClearance)
+                stripEdges.push_back({a, b, .75 * std::hypot(b.x() - a.x(), b.y() - a.y())});
+        }
+        const auto ring = plan::orderedPatchBoundary(patch);
+        if (ring.size() >= 3) {
+            patchRings.emplace_back(ring.begin(), ring.end());
+            patchBoxes.push_back(ring.boundingRect());
+        }
+    }
+    for (auto q : nodes)
+        grid.add(q, q, 0);
+    // Lines keep three quarters of an edge away from each strip edge: a line closer than that
+    // would leave triangles too small for the strip's fixed edge beside it.
+    double stripMax = 0;
+    for (const auto &e : stripEdges)
+        stripMax = std::max(stripMax, e.clear);
+    Bins strips(std::max(stripMax, hMin));
+    for (std::size_t i = 0; i < stripEdges.size(); ++i)
+        strips.add(stripEdges[i].a, stripEdges[i].b, int(i));
+    auto nearStrip = [&](Point2 q) {
+        return stripMax > 0 && strips.any(q.x() - stripMax, q.y() - stripMax, q.x() + stripMax,
+                                          q.y() + stripMax, [&](Point2 a, Point2 b, int owner) {
+                                              const double c = stripEdges[owner].clear;
+                                              return distance2(q, a, b) < c * c;
+                                          });
+    };
+    DomainIndex domain(r.points, r.paths, work);
+    auto insideDomain = [&](Point2 q) {
+        if (!domain.contains(q))
+            return false;
+        for (std::size_t i = 0; i < patchRings.size(); ++i)
+            if (patchBoxes[i].contains(q) && inRing(patchRings[i], q))
+                return false;
+        return true;
+    };
+    std::vector<std::size_t> order(lines.size());
+    std::vector<double> length(lines.size());
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        order[i] = i;
+        length[i] = lengthOf(lines[i]);
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [&](std::size_t a, std::size_t b) { return length[a] > length[b]; });
+    // An interior angle under 30 degrees: the line folds back there.
+    auto foldsAt = [](Point2 a, Point2 b, Point2 c) {
+        const Point2 u = a - b, v = c - b;
+        const double lu = std::hypot(u.x(), u.y()), lv = std::hypot(v.x(), v.y());
+        if (!(lu > 0) || !(lv > 0))
+            return false;
+        return (u.x() * v.x() + u.y() * v.y()) / (lu * lv) > .8660254037844386; // cos 30°
+    };
+    std::vector<char> kept(lines.size(), 0);
+    std::size_t current = 0;
+    // A fold-free piece: kept when long enough and clear of everything else and of itself.
+    auto keep = [&](const std::vector<Point2> &dd, bool closed) {
+        auto path = dd;
+        if (closed)
+            path.push_back(path.front());
+        if (lengthOf(path) < minLen)
+            return;
+        const std::size_t n = dd.size(), edges = closed ? n : n - 1;
+        for (std::size_t k = 0; k < edges; ++k) {
+            work.tick();
+            if (grid.near(dd[k], dd[(k + 1) % n], clear, -1))
+                return;
+        }
+        if (selfNear(dd, closed, clear, work))
+            return;
+        addLine(dd, closed);
+        out.push_back({dd, closed});
+        kept[current] = 1;
+    };
+    // The desktop's accept(): a fold-back splits the piece into its legs, the first kept or not
+    // before the second (which then fails the clearance test against the first); a folding ring
+    // is dropped. A loop here where the desktop recurses on the second leg.
+    auto accept = [&](std::vector<Point2> pts, bool closed) {
+        for (;;) {
+            std::vector<Point2> dd;
+            for (auto q : pts)
+                if (dd.empty() || dd.back() != q)
+                    dd.push_back(q);
+            if (closed && dd.size() > 1 && dd.front() == dd.back())
+                dd.pop_back();
+            if (dd.size() < (closed ? 3u : 2u))
+                return;
+            const std::size_t n = dd.size();
+            std::size_t fold = n;
+            for (std::size_t k = closed ? 0 : 1; fold == n && k < (closed ? n : n - 1); ++k)
+                if (foldsAt(dd[(k + n - 1) % n], dd[k], dd[(k + 1) % n]))
+                    fold = k;
+            if (fold == n) {
+                keep(dd, closed);
+                return;
+            }
+            if (closed)
+                return;
+            keep({dd.begin(), dd.begin() + fold + 1}, false);
+            pts.assign(dd.begin() + fold, dd.end());
+        }
+    };
+    for (auto li : order) {
+        work.check();
+        current = li;
+        if (!(lineSeg[li] > 0))
+            continue;
+        const double dev = std::max(.25 * hMin, .75 * lineSeg[li]),
+                     D = hMin + 2 * lineSeg[li] + 2 * dev;
+        std::vector<Point2> pts;
+        for (auto q : lines[li])
+            if (finite(q) && (pts.empty() || pts.back() != q))
+                pts.push_back(q);
+        const bool closed = pts.size() >= 4 && pts.front() == pts.back();
+        if (closed)
+            pts.pop_back();
+        if (pts.size() < 2)
+            continue;
+        const std::size_t n = pts.size();
+        std::vector<char> blocked(n, 0);
+        std::size_t firstBlocked = n;
+        for (std::size_t k = 0; k < n; ++k) {
+            work.tick();
+            blocked[k] = grid.nearest2(pts[k], D, -1) < D * D || nearStrip(pts[k]);
+            if (blocked[k] && firstBlocked == n)
+                firstBlocked = k;
+        }
+        if (closed && firstBlocked == n) {
+            if (!insideDomain(pts.front()))
+                continue;
+            auto ring = pts;
+            ring.push_back(ring.front());
+            ring = simplifyRing(ring, dev);
+            ring = resampleRingMinLength(ring, hMin, dev);
+            accept(ring, true);
+            continue;
+        }
+        // Open runs; a closed chain is rotated to start on a blocked point so no run wraps.
+        std::vector<Point2> seq;
+        std::vector<char> seqBlocked;
+        if (closed)
+            for (std::size_t k = 0; k < n; ++k) {
+                seq.push_back(pts[(firstBlocked + k) % n]);
+                seqBlocked.push_back(blocked[(firstBlocked + k) % n]);
+            }
+        else {
+            seq = pts;
+            seqBlocked = blocked;
+        }
+        for (std::size_t k = 0; k < seq.size();) {
+            if (seqBlocked[k]) {
+                ++k;
+                continue;
+            }
+            std::vector<Point2> run;
+            while (k < seq.size() && !seqBlocked[k])
+                run.push_back(seq[k++]);
+            if (run.size() < 2 || !insideDomain(run.front()))
+                continue;
+            run = simplifyPolyline(run, dev);
+            run = resampleMinLength(run, hMin, dev);
+            accept(run, false);
+        }
+    }
+    if (keptLines)
+        *keptLines = std::size_t(std::count(kept.begin(), kept.end(), 1));
+    return out;
+}
+// The caller's floor size and nodes, shared by the conduit strips and the terrain lines and kept
+// for the expanded strip request.
+struct FloorSize {
+    double h = 0;
+    std::vector<Point2> nodes;
+};
 }
 
 static JobResult runAttempt(const JobRequest &request, const Providers &supplied,
                             EventChannel *events, int attempt, int *retryRegion,
-                            std::string *retryReason, int *leakedPatch = nullptr)
+                            std::string *retryReason, int *leakedPatch = nullptr,
+                            const FloorSize *inherited = nullptr)
 {
     using namespace native_detail;
     Providers providers = supplied;
@@ -697,6 +1077,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         requireFinite(o.coarseningReferenceSize, "ordering reference size", false);
         requireFinite(o.latticeSpacing, "lattice spacing");
         requireFinite(o.stripSizeScale, "strip size scale", false);
+        requireFinite(o.minimumTerrainLineLength, "minimum terrain line length");
         if (!std::isfinite(o.flatElevation) || o.minimumAngleDegrees > 34 ||
             (o.adjacentRatio > 0 && o.adjacentRatio < 1) || o.coarsenPasses < 0 ||
             o.coarsenPasses > 10 || o.smoothingPasses < 0 || o.smoothingPasses > 10 ||
@@ -767,7 +1148,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         for (const auto &path : request.paths) {
             work.tick();
             hasOuter |= path.kind == PathKind::Outer;
-            if (int(path.kind) > int(PathKind::Region))
+            if (int(path.kind) > int(PathKind::Terrain))
                 fail("path_kind", "Unknown path kind.");
             if (path.vertices.size() < 2)
                 fail("path_geometry", "Source path has fewer than two vertices.");
@@ -800,8 +1181,8 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                     const auto b = plan::Polygon(line).boundingRect();
                     extent = firstBounds ? b : extent.united(b);
                     firstBounds = false;
-                } else if (!request.sizeFieldFeatures)
-                    continue;
+                } else if (!request.sizeFieldFeatures || path.kind == PathKind::Terrain)
+                    continue; // Terrain lines do not seed sizing (they are steps, below).
                 else if (path.kind == PathKind::Hole)
                     holes.append(line);
                 else
@@ -813,6 +1194,22 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             sizeField = std::make_shared<plan::SizeField>();
             auto settings = *request.sizeField;
             settings.footprintBounds = true;
+            // The lines the job will keep become mesh edges: the field does not refine around
+            // their steps. As the desktop dialog (previewTerrainBreaklines()): the lines prepared
+            // against the request as given, before strips, at the minimum target; all of them
+            // without one.
+            if (!request.terrainLines.empty() && o.minimumTarget > 0)
+                for (const auto &piece :
+                     prepareTerrainLines(request, request.fixedPatches, nodesOf(request),
+                                         o.minimumTarget, false, work)) {
+                    plan::Vector<Point2> step(piece.points);
+                    if (piece.closed)
+                        step.append(step.first());
+                    settings.steps.append(std::move(step));
+                }
+            else
+                for (const auto &line : request.terrainLines)
+                    settings.steps.append(plan::Vector<Point2>(line));
             if (!sizeField->build(extent, lines, holes, pins, settings))
                 fail("size_field", "Native size field could not be built.");
             const auto prior = providers.maximumSize;
@@ -839,18 +1236,27 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 fail("terrain_policy", "Invalid resolved footprint terrain tolerance.");
             return v;
         };
+        FloorSize own;
+        const FloorSize *callerFloor = inherited;
+        if (!callerFloor && (!request.stripWidths.empty() || !request.terrainLines.empty())) {
+            own.nodes = nodesOf(request);
+            own.h = floorSize(request, own.nodes, maximumSize);
+            callerFloor = &own;
+        }
         if (!request.stripWidths.empty()) {
             // Conduit strips are placed once the size field, built from the whole lines as the
-            // desktop's, is known; the expanded request is meshed with it. A strip whose ring does
-            // not match its neighbors is dropped and the job run again, as the desktop.
+            // desktop's, is known; the expanded request is meshed with it (with the caller's floor
+            // and nodes, for the terrain lines). A strip whose ring does not match its neighbors
+            // is dropped and the job run again, as the desktop.
             const auto limits = patchLimits(request, providers, maximumSize, tolerance);
             std::set<std::size_t> leaked;
             for (int pass = 0;; ++pass) {
-                auto placed = placeConduitStrips(request, maximumSize, limits, leaked, work);
+                auto placed = placeConduitStrips(request, maximumSize, callerFloor->nodes,
+                                                 callerFloor->h, limits, leaked, work);
                 placed.request.sizeField.reset();
                 int leak = -1;
                 auto inner = runAttempt(placed.request, providers, events, attempt, retryRegion,
-                                        retryReason, &leak);
+                                        retryReason, &leak, callerFloor);
                 if (inner.report.code == "patch_interface" && leak >= int(placed.firstPatch) &&
                     pass < 63) {
                     leaked.insert(placed.runOfPatch[leak - placed.firstPatch]);
@@ -913,7 +1319,33 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                     }
             }
         }
-        const auto &workingPoints = planRequested ? planned.points : request.points;
+        // Terrain break lines come after every patch, as the desktop's: strips, fixed and planned
+        // quad patches win. The lines are cut back from the patches, three quarters of an edge
+        // clear of each patch edge, runs inside a patch dropped; the kept pieces join the
+        // triangulation as Terrain paths, their points after the working points.
+        std::vector<Path> terrainPaths;
+        if (!request.terrainLines.empty()) {
+            std::size_t keptLines = 0;
+            const auto pieces = prepareTerrainLines(request, planned.patches, callerFloor->nodes,
+                                                    callerFloor->h, true, work, &keptLines);
+            report.terrainLines = request.terrainLines.size();
+            report.terrainLinesKept = pieces.size();
+            report.terrainLinesDropped = request.terrainLines.size() - keptLines;
+            if (!pieces.empty() && !planRequested)
+                planned.points = request.points;
+            for (const auto &piece : pieces) {
+                Path path;
+                path.kind = PathKind::Terrain;
+                path.closed = piece.closed;
+                for (auto q : piece.points) {
+                    path.vertices.push_back(Index(planned.points.size()));
+                    planned.points.push_back(q);
+                }
+                terrainPaths.push_back(std::move(path));
+            }
+        }
+        const auto &workingPoints =
+            planRequested || !terrainPaths.empty() ? planned.points : request.points;
         ConstrainedDelaunay cdt;
         ConstrainedDelaunay::Vector<int> inputMap;
         publish(EventKind::Stage, "triangulation", 5);
@@ -938,6 +1370,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         // duplicate coordinates/closing records do not become zero-length edges.
         std::vector<Path> paths = request.paths;
         paths.insert(paths.end(), planned.extraPaths.begin(), planned.extraPaths.end());
+        paths.insert(paths.end(), terrainPaths.begin(), terrainPaths.end());
         const auto deliveredPathCount = paths.size();
         for (auto &path : paths) {
             std::vector<Index> vertices;
@@ -946,7 +1379,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 if (vertices.empty() || vertices.back() != canonical)
                     vertices.push_back(canonical);
             }
-            const bool closed = path.kind != PathKind::Line || path.closed;
+            const bool closed = closedPath(path);
             if (closed && vertices.size() > 1 && vertices.front() == vertices.back())
                 vertices.pop_back();
             if (vertices.size() < (closed ? 3u : 2u))
@@ -1395,6 +1828,9 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 result.inputVertexToOutput[i] = outMap[inputMap[i]];
         }
         std::unordered_set<std::uint64_t> outlineKeys;
+        // Per mesh.edges entry (missing entries false): delivered for a Terrain path, so no
+        // region barrier, as the desktop's terrain lines are not in its flood-locked edges.
+        std::vector<bool> alignmentOnly;
         {
             SourceChains source(mesh, std::move(availableEdges), work);
             for (std::size_t pi = 0; pi < deliveredPathCount; ++pi) {
@@ -1408,12 +1844,20 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                     work.tick();
                     const auto from = outMap[inputMap[path.vertices[k]]],
                                to = outMap[inputMap[path.vertices[(k + 1) % path.vertices.size()]]];
+                    // Terrain points are no source points, so unused_source_point does not
+                    // check them: a missing one fails here.
+                    if (from == missingIndex || to == missingIndex)
+                        fail("constraint_chain", "A constraint vertex is outside the mesh.");
                     auto chain = source.chain(from, to);
                     if (chain.size() < 2)
                         fail("constraint_chain",
                              "Required source has no incident cell-edge chain.");
                     for (std::size_t j = 0; j + 1 < chain.size(); ++j) {
                         mesh.edges.push_back({chain[j], chain[j + 1], path.marker});
+                        if (path.kind == PathKind::Terrain) {
+                            alignmentOnly.resize(mesh.edges.size(), false);
+                            alignmentOnly.back() = true;
+                        }
                         delivered.vertices.push_back(chain[j]);
                         if (path.kind == PathKind::Outer || path.kind == PathKind::Hole)
                             outlineKeys.insert(edgeKey(chain[j], chain[j + 1]));
@@ -1542,9 +1986,12 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         }
         // Independent source geometry/side audit sees only the real domain and
         // holes, not the artificial CDT cavities used to install patches.
+        // Terrain lines are left out, as the desktop audits only its accepted constraints.
         plan::Vector<plan::SimplificationFeature> sourceFeatures;
         for (std::size_t i = 0; i < deliveredPathCount; ++i) {
             const auto &path = paths[i];
+            if (path.kind == PathKind::Terrain)
+                continue;
             plan::SimplificationFeature f;
             f.id = std::to_string(path.id);
             f.closed = path.closed;
@@ -1595,9 +2042,12 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                                                : RunStatus::Infeasible);
         report.constraintAuditPassed = true;
         report.constraintSegments = sourceAudit.segmentsChecked;
-        // Region labels cross artificial patch seams, but never authored
-        // constraint edges. Union actual delivered faces instead of flooding
+        // Region labels cross artificial patch seams and terrain lines, but never other
+        // authored constraint edges. Union actual delivered faces instead of flooding
         // only the remaining CDT (a seed may be inside a mapped patch).
+        auto barrier = [&](std::size_t edge) {
+            return edge >= alignmentOnly.size() || !alignmentOnly[edge];
+        };
         const bool regionTags = !request.regions.empty() ||
                                 std::any_of(request.quadRegions.begin(), request.quadRegions.end(),
                                             [](const auto &r) { return r.attribute != 0; });
@@ -1613,8 +2063,9 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 return a;
             };
             std::unordered_set<std::uint64_t> barriers;
-            for (auto edge : mesh.edges)
-                barriers.insert(edgeKey(edge.a, edge.b));
+            for (std::size_t i = 0; i < mesh.edges.size(); ++i)
+                if (barrier(i))
+                    barriers.insert(edgeKey(mesh.edges[i].a, mesh.edges[i].b));
             for (std::size_t at = 0; at < records.size();) {
                 work.tick();
                 auto end = at + 1;
@@ -1677,8 +2128,11 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                     }
                 if (cell == missingIndex)
                     fail("region_seed", "Region seed is outside the delivered domain.");
-                for (const auto &edge : mesh.edges) {
+                for (std::size_t i = 0; i < mesh.edges.size(); ++i) {
                     work.tick();
+                    if (!barrier(i))
+                        continue;
+                    const auto &edge = mesh.edges[i];
                     const auto &a = mesh.vertices[edge.a], &b = mesh.vertices[edge.b];
                     if (seed.point.x() >= std::min(a.x, b.x) &&
                         seed.point.x() <= std::max(a.x, b.x) &&

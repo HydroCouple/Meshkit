@@ -401,6 +401,8 @@ JobRequest request(PyObject *d)
                     path.kind = PathKind::Line;
                 else if (s == "region")
                     path.kind = PathKind::Region;
+                else if (s == "terrain")
+                    path.kind = PathKind::Terrain;
                 else
                     invalid("Unknown path kind.");
             }
@@ -868,10 +870,11 @@ PyObject *meshPaths(MeshObject *self, void *)
             put(d.p, "marker", PyLong_FromLong(p.marker));
             put(d.p, "closed", PyBool_FromLong(p.closed));
             put(d.p, "kind",
-                PyUnicode_FromString(p.kind == PathKind::Outer    ? "outer"
-                                     : p.kind == PathKind::Hole   ? "hole"
-                                     : p.kind == PathKind::Region ? "region"
-                                                                  : "line"));
+                PyUnicode_FromString(p.kind == PathKind::Outer     ? "outer"
+                                     : p.kind == PathKind::Hole    ? "hole"
+                                     : p.kind == PathKind::Region  ? "region"
+                                     : p.kind == PathKind::Terrain ? "terrain"
+                                                                   : "line"));
             checked(PyList_Append(list.p, d.p) == 0);
         }
         return list.release();

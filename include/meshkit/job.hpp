@@ -150,6 +150,13 @@ struct JobOptions {
      * Legacy sizing passes 1.22) gives that multiple, so strips size their quads as the desktop.
      */
     double stripSizeScale = 1;
+    /**
+     * @brief Shortest terrain line piece kept (JobRequest::terrainLines), XY units, finite and
+     * >= 0; 0 (default) means four floor sizes, as the desktop generator's terrainMinLineLength.
+     * The desktop dialog passes the resolution's minimum break-line length, by default four
+     * minimum cell sizes.
+     */
+    double minimumTerrainLineLength = 0;
     Limits limits; ///< Resource caps of the job.
 };
 /**
@@ -208,6 +215,31 @@ struct JobRequest {
      * stays a constrained line. JobReport::planning lists every strip as "conduit:<path id>".
      */
     std::vector<double> stripWidths;
+    /**
+     * @brief Terrain break lines, as the desktop generator's setTerrainBreaklines(): dense XY
+     * polylines (about one grid spacing between points, e.g. from extractTerrainLines() and
+     * rankTerrainLines()), a closed loop repeating its first point. Nonfinite and repeated
+     * points are skipped.
+     *
+     * As the desktop, after every quad patch is placed (conduit strips, fixed patches, quad region
+     * patches and automatic blocks, which therefore win over the lines and are planned without
+     * them), each line (longest first) is cut back to where every point lies at least
+     * D = h + 2s + 2dev from the other paths, quad region rings, patch boundaries, nodes (points on
+     * no path, or marked) and the lines already kept, and at least three quarters of an edge's
+     * length from each patch boundary edge, inside the domain and outside holes and patches.
+     * Here s is the line's largest point spacing, dev = max(h / 4, 0.75 s) and h the floor size:
+     * the minimum target, else a quarter of the smallest target size (size bound /
+     * stripSizeScale) at a path vertex or node. Each remaining run is simplified within dev
+     * (Douglas-Peucker, then points closer than h dropped), split where it folds back (an angle
+     * under 30 degrees), and kept when at least JobOptions::minimumTerrainLineLength long and
+     * h / 4 clear of everything else and of itself. A kept piece becomes a PathKind::Terrain path
+     * with marker 0: constrained, delivered as edges, but no region barrier. With #sizeField the
+     * lines the job would keep before strip and patch placement (prepared at the minimum target,
+     * or all lines when it is 0, as the desktop's previewTerrainBreaklines()) are added to its
+     * SizeFieldOptions::steps. JobReport counts the lines given, the pieces kept and the lines
+     * dropped.
+     */
+    std::vector<std::vector<Point2>> terrainLines;
     /**
      * @brief Optional graded size field built from the source paths and marked points; its bound is
      * combined with Providers::maximumSize (smallest positive value). footprintBounds is forced on.
@@ -333,6 +365,16 @@ struct JobReport : OperationReport {
      * @brief Conduit strip runs left as constrained lines; #planning gives the reasons.
      */
     std::uint64_t stripsPlaced = 0, stripsDropped = 0;
+    /**
+     * @var terrainLines
+     * @brief Lines in JobRequest::terrainLines.
+     * @var terrainLinesKept
+     * @brief Pieces kept as PathKind::Terrain paths (a line cut back around a constraint or split
+     * where it folds can give several).
+     * @var terrainLinesDropped
+     * @brief Lines of which no piece was kept.
+     */
+    std::uint64_t terrainLines = 0, terrainLinesKept = 0, terrainLinesDropped = 0;
     /**
      * @var belowMinimum
      * @brief Cells whose nominal size is below JobOptions::minimumTarget (advisory).

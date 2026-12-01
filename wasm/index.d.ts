@@ -48,6 +48,13 @@ export interface MeshRequest {
     spacing?: number; tag?: string}[];
   /** Prebuilt quad patches (makeSweptPatch / makeBankPairPatch), inserted as given; refused with `cells: "triangles"`. */
   fixedPatches?: QuadPatch[];
+  /**
+   * Terrain break lines (flat XY, two or more pairs each; a loop repeats its first point), e.g. from extractTerrainLines and
+   * rankTerrainLines. As the desktop generator, each is cut back from the other constraints, strips, patches and nodes,
+   * simplified, split where it folds back and kept when at least `options.minimumTerrainLineLength` long; kept pieces are
+   * mesh edges (`terrainEdgeVertices`) that do not bound regions. With `sizeField` they are its steps.
+   */
+  terrainLines?: ArrayLike<number>[];
   /** Meshing policy; the native job refuses out-of-range values with code "option". */
   options?: {
     minimumTarget?: number;        // advisory minimum nominal size, >= 0 (0 off)
@@ -59,6 +66,7 @@ export interface MeshRequest {
     terrainTolerance?: number;     // >= 0; positive enables terrain certification (raster required)
     latticeSpacing?: number;       // smallest hexagonal seeding lattice spacing, >= 0 (0 off)
     stripSizeScale?: number;       // size bound ÷ a strip's target cell size, > 0 (1.22 under Legacy sizing)
+    minimumTerrainLineLength?: number; // shortest terrain line piece kept, >= 0 (0: four floor sizes)
     /** The terrain tolerance rule: constant (default) or scaled with the footprint's target size (needs terrainTolerance). */
     terrainPolicy?: {mode?: "constant" | "targetSize"; referenceSize?: number; minimumTolerance?: number; maximumTolerance?: number};
     smoothingPasses?: number;      // 0..10
@@ -80,6 +88,8 @@ export interface MeshRequest {
 export interface MeshReport {
   algorithmVersion: string; constraintAuditPassed: boolean; constraintSegments: number;
   plannedPatches: number; planningRetries: number; inserted: number; removed: number; latticeSeeds: number; stripsPlaced: number; stripsDropped: number;
+  /** Terrain lines given, pieces kept (a line cut around a constraint gives several) and lines with no piece kept. */
+  terrainLines: number; terrainLinesKept: number; terrainLinesDropped: number;
   belowMinimum: number; edgeConflicts: number; sizeConflicts: number; transitionConflicts: number;
   terrainConflicts: number; terrainUnknown: number; largestAdjacentRatio: number; largestTerrainRatio: number;
   sharedSides: number;
@@ -98,12 +108,17 @@ export type MeshResult =
      xyz: Float64Array; triangles: Uint32Array; triangleRegion: Int32Array;
      quads: Uint32Array; quadRegion: Int32Array;
      edgeVertices: Uint32Array; edgeMarkers: Int32Array;
+     /** Edges of the kept terrain lines (vertex pairs): alignment only, not in edgeVertices. */
+     terrainEdgeVertices: Uint32Array;
      vertexMarkers: Int32Array; vertexIds: Float64Array; sourceVertex: Uint32Array;
      labels: {id: number; name: string}[];
      metadata: {horizontalMetresPerUnit: number; verticalMetresPerUnit: number; crs: string; description: string}};
 /** A quad patch in local indices: vertices (flat XY), quads (four indices each), boundary segments (index pairs). */
 export interface QuadPatch {ok?: true; xy: ArrayLike<number>; quads: ArrayLike<number>; boundary: ArrayLike<number>; tag?: string}
 export type PatchResult = (QuadPatch & {ok: true}) | {ok: false; status: string; message: string};
+/** A node grid like `raster`: nodes west to east, then south to north; NaN heights unknown. */
+export interface TerrainGrid {columns: number; rows: number; x: number; y: number; dx: number; dy: number; heights: ArrayLike<number>}
+export type TerrainLinesResult = {ok: true; lines: Float64Array[]} | {ok: false; status: string; message: string};
 export default function createMeshKit(options?: {locateFile?: (name: string) => string}):
   Promise<{
     runJob(request: MeshRequest): MeshResult;
@@ -111,4 +126,17 @@ export default function createMeshKit(options?: {locateFile?: (name: string) => 
     makeSweptPatch(spec: {centreline: ArrayLike<number>; width: number; across: number; along?: number; tag?: string}): PatchResult;
     /** A bank-pair corridor: `across` quads between two bank polylines (flat XY), stations every `along` on the longer bank. */
     makeBankPairPatch(spec: {bankA: ArrayLike<number>; bankB: ArrayLike<number>; across: number; along?: number; tag?: string}): PatchResult;
+    /**
+     * The desktop's terrain break-line detector: lines (flat XY; a loop repeats its first point) where the grid bends
+     * sharply. `tolerance` (> 0, Z units) is the break strength a line must reach; it grows through nodes of at least
+     * `lowRatio` (default 0.7) times that; lines of fewer than `minPixels` points (default 5) are dropped.
+     */
+    extractTerrainLines(spec: {grid: TerrainGrid; tolerance: number; lowRatio?: number; minPixels?: number}): TerrainLinesResult;
+    /**
+     * The desktop's ranking: the `maxKeep` lines with the largest integrated step |z(left) - z(right)| sampled `offset`
+     * to either side, in input order. The grid is sampled as the desktop's terrain reference: bilinear between nodes, the
+     * outer value held up to one spacing beyond the outer nodes, NaN where a supporting node is unknown.
+     */
+    rankTerrainLines(spec: {lines: ArrayLike<number>[]; grid: TerrainGrid; offset: number; maxKeep: number}):
+      {ok: true; lines: Float64Array[]; kept: number; smallestStep: number} | {ok: false; status: string; message: string};
   }>;
