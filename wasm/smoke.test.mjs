@@ -192,6 +192,7 @@ test("a conduit strip crosses the bridge: quads along the line, the line kept as
   assert.ok(strip.ok, strip.message);
   assert.equal(strip.quads.length / 4, 100);
   assert.deepEqual(strip.report.planning.map((d) => [d.source, d.disposition, d.cells]), [["conduit:2", "accepted", 100]]);
+  assert.deepEqual([strip.report.stripsPlaced, strip.report.stripsDropped], [1, 0]);
   assert.equal(strip.sourceVertex.length, 6);
   let length = 0;
   for (let k = 0; k < strip.edgeMarkers.length; k++)

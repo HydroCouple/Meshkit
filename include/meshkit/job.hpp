@@ -327,6 +327,13 @@ struct JobReport : OperationReport {
     std::uint64_t inserted = 0, removed = 0, removalAttempts = 0, queuePeak = 0;
     std::uint64_t latticeSeeds = 0; ///< Vertices inserted by lattice seeding.
     /**
+     * @var stripsPlaced
+     * @brief Conduit strips meshed as quads (one per run of a line with a strip width).
+     * @var stripsDropped
+     * @brief Conduit strip runs left as constrained lines; #planning gives the reasons.
+     */
+    std::uint64_t stripsPlaced = 0, stripsDropped = 0;
+    /**
      * @var belowMinimum
      * @brief Cells whose nominal size is below JobOptions::minimumTarget (advisory).
      * @var edgeConflicts

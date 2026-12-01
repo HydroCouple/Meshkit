@@ -222,6 +222,7 @@ void conduitStrips()
     CHECK(validateMesh(result.mesh).complete() && result.report.constraintAuditPassed);
     const auto *d = decision(result, "conduit:3");
     CHECK(d && d->disposition == plan::PatchDisposition::Accepted && d->cells == 100);
+    CHECK(result.report.stripsPlaced == 1 && result.report.stripsDropped == 0);
     CHECK(result.report.counts.quads == 100 && result.inputVertexToOutput.size() == 6);
     // The conduit stays whole as marker-7 edges: the middle row and both plain ends, 160 long.
     double length = 0;
@@ -244,7 +245,7 @@ void conduitStrips()
     CHECK(crowded.report.complete() && crowded.report.counts.quads == 0);
     CHECK(decision(crowded, "conduit:3")->reason.find("crowds another constraint") != std::string::npos);
     auto node = runJob(stripRequest({{100, 51}}));
-    CHECK(node.report.complete() && node.report.counts.quads == 0);
+    CHECK(node.report.complete() && node.report.counts.quads == 0 && node.report.stripsDropped == 1);
     CHECK(decision(node, "conduit:3")->reason == "a node lies inside it");
     auto inside = runJob(stripRequest({{90, 49.5}, {110, 49.5}}, {{{6, 7}, PathKind::Line}}));
     CHECK(inside.report.complete() && decision(inside, "conduit:3")->reason == "another constraint lies inside it");
@@ -269,7 +270,7 @@ void conduitStrips()
     int strips = 0;
     for (const auto &e : turned.report.planning)
         strips += e.source == "conduit:3";
-    CHECK(strips == 2);
+    CHECK(strips == 2 && turned.report.stripsPlaced + turned.report.stripsDropped == 2);
     // Widths: one per path, only on open lines, and quads allowed.
     auto bad = stripRequest();
     bad.stripWidths[0] = 6;

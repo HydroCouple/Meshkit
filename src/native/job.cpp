@@ -858,10 +858,14 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 }
                 if (inner.inputVertexToOutput.size() > request.points.size())
                     inner.inputVertexToOutput.resize(request.points.size());
-                auto &planning = inner.report.planning;
-                planning.insert(planning.begin(), placed.decisions.begin(), placed.decisions.end());
-                if (planning.size() > 256)
-                    planning.resize(256);
+                for (const auto &d : placed.decisions) {
+                    if (d.disposition == plan::PatchDisposition::Accepted)
+                        ++inner.report.stripsPlaced;
+                    else
+                        ++inner.report.stripsDropped;
+                    if (inner.report.planning.size() < 256)
+                        inner.report.planning.push_back(d);
+                }
                 return inner;
             }
         }

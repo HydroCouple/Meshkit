@@ -77,7 +77,7 @@ export interface MeshRequest {
 }
 export interface MeshReport {
   algorithmVersion: string; constraintAuditPassed: boolean; constraintSegments: number;
-  plannedPatches: number; planningRetries: number; inserted: number; removed: number; latticeSeeds: number;
+  plannedPatches: number; planningRetries: number; inserted: number; removed: number; latticeSeeds: number; stripsPlaced: number; stripsDropped: number;
   belowMinimum: number; edgeConflicts: number; sizeConflicts: number; transitionConflicts: number;
   terrainConflicts: number; terrainUnknown: number; largestAdjacentRatio: number; largestTerrainRatio: number;
   sharedSides: number;

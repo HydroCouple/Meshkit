@@ -244,6 +244,8 @@ val reportObject(const meshkit::JobReport& r)
     out.set("inserted", static_cast<double>(r.inserted));
     out.set("removed", static_cast<double>(r.removed));
     out.set("latticeSeeds", static_cast<double>(r.latticeSeeds));
+    out.set("stripsPlaced", static_cast<double>(r.stripsPlaced));
+    out.set("stripsDropped", static_cast<double>(r.stripsDropped));
     out.set("belowMinimum", static_cast<double>(r.belowMinimum));
     out.set("edgeConflicts", static_cast<double>(r.edgeConflicts));
     out.set("sizeConflicts", static_cast<double>(r.sizeConflicts));
