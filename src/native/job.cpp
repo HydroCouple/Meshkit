@@ -419,11 +419,14 @@ struct PlacedStrips {
     std::size_t firstPatch = 0;          // Index of the first strip in request.fixedPatches.
     std::vector<std::size_t> runOfPatch; // Candidate run of each strip patch.
 };
+// `regionPatches`, PatchRouting::Legacy's region patches (placed before the strips, as the
+// desktop's), join the strip rings of the checker.
 PlacedStrips placeConduitStrips(const JobRequest &r,
                                 const std::function<double(const Box2 &)> &maximumSize,
                                 const std::vector<Point2> &nodes, double hMin,
                                 const plan::PatchLimits &limits,
-                                const std::set<std::size_t> &leaked, Work &work)
+                                const std::set<std::size_t> &leaked,
+                                const std::vector<plan::PatchMesh> &regionPatches, Work &work)
 {
     constexpr double kStripMaxTurnDeg = 45;
     const auto &o = r.options;
@@ -509,6 +512,13 @@ PlacedStrips placeConduitStrips(const JobRequest &r,
             polyGrid.add(ring[k], ring[(k + 1) % ring.size()], -4);
             checker.add(ring[k], ring[(k + 1) % ring.size()], -3);
         }
+        rings.push_back(std::move(ring));
+    }
+    for (const auto &patch : regionPatches) {
+        const auto outline = plan::orderedPatchBoundary(patch);
+        std::vector<Point2> ring(outline.begin(), outline.end());
+        for (std::size_t k = 0; k < ring.size(); ++k)
+            checker.add(ring[k], ring[(k + 1) % ring.size()], -3);
         rings.push_back(std::move(ring));
     }
     for (auto q : nodes)
@@ -1382,6 +1392,147 @@ PatchKey patchKey(const std::vector<Point2> &outline, double hMin)
                  quantum = std::max(1e-9, 1e-6 * std::max(hMin, 1e-6));
     return {std::llround(cx / n / quantum), std::llround(cy / n / quantum)};
 }
+// The desktop's Legacy quad regions (meshgenerator.cpp 2571-2621), before the conduit strips: each
+// region (in order) whose CCW ring has exactly four corners becomes one mapped patch at its
+// spacing (else the smallest size at quarter steps along its ring, at least hMin), kept when it
+// fits as a conduit strip would (stripMisfit against r's paths, strip lines whole, the region
+// rings, the fixed patches and the patches kept before it), its ring has not leaked and, with
+// `gate` (the desktop's terrainToleranceForFootprint), no TrianglesOnly region holds a cell center
+// and the patch passes those limits. One decision per region, with the desktop's messages.
+LegacyRegions placeLegacyRegions(const JobRequest &r,
+                                 const std::function<double(const Box2 &)> &maximumSize,
+                                 const std::vector<Point2> &nodes, double hMin,
+                                 const plan::PatchLimits *gate, const std::set<PatchKey> *leaked,
+                                 Work &work)
+{
+    const auto &o = r.options;
+    auto hClamped = [&](Point2 q) {
+        const double bound = maximumSize({q, q}), h = bound > 0 ? bound / o.stripSizeScale : 0.;
+        return h > 0 ? std::max(h, hMin) : h;
+    };
+    // The smallest size along a ring (quarter steps), hMin where none applies.
+    auto minSizeOn = [&](const plan::Polygon &ring) {
+        double h = std::numeric_limits<double>::infinity();
+        for (int k = 0; k < ring.size(); ++k)
+            for (int f = 0; f < 4; ++f) {
+                const double hq =
+                    hClamped(ring[k] + (ring[(k + 1) % ring.size()] - ring[k]) * (f / 4.));
+                if (hq > 0)
+                    h = std::min(h, hq);
+            }
+        return std::isfinite(h) ? h : hMin;
+    };
+    // Owners: path index, then the region rings after the paths; -3 patch rings, -4 fixed patch
+    // boundaries (the desktop's patch boundary polys).
+    const int regionOwner = int(r.paths.size());
+    Bins checker(std::max(4 * hMin, 1e-9));
+    auto add = [&](const std::vector<Point2> &line, bool closed, int owner) {
+        for (std::size_t k = 0; k + 1 < line.size() + (closed ? 1 : 0); ++k)
+            checker.add(line[k], line[(k + 1) % line.size()], owner);
+    };
+    for (std::size_t i = 0; i < r.paths.size(); ++i) {
+        std::vector<Point2> line;
+        for (auto v : r.paths[i].vertices)
+            line.push_back(r.points[v]);
+        add(line, closedPath(r.paths[i]), int(i));
+    }
+    std::vector<std::vector<Point2>> rings(r.quadRegions.size()), masks;
+    for (std::size_t i = 0; i < r.quadRegions.size(); ++i) {
+        const auto &region = r.quadRegions[i];
+        rings[i] = openRing(region.ring);
+        if (!region.isBackground && !region.automaticCandidate && rings[i].size() >= 3)
+            add(rings[i], true, regionOwner + int(i));
+        if (region.mode == plan::QuadRegionMode::TrianglesOnly)
+            masks.push_back(rings[i]);
+    }
+    std::vector<std::vector<Point2>> patchRings;
+    for (const auto &patch : r.fixedPatches) {
+        for (const auto &seg : patch.boundarySegments)
+            if (seg.first >= 0 && seg.first < int(patch.xy.size()) && seg.second >= 0 &&
+                seg.second < int(patch.xy.size()))
+                checker.add(patch.xy[seg.first], patch.xy[seg.second], -4);
+        const auto outline = plan::orderedPatchBoundary(patch);
+        patchRings.emplace_back(outline.begin(), outline.end());
+        add(patchRings.back(), true, -3);
+    }
+    DomainIndex domain(r.points, r.paths, work);
+    LegacyRegions out;
+    for (std::size_t i = 0; i < r.quadRegions.size(); ++i) {
+        work.check();
+        const auto &region = r.quadRegions[i];
+        plan::PatchDecision d;
+        d.source = region.tag.empty() ? "region:" + std::to_string(i) : std::string(region.tag);
+        d.region = int(i);
+        auto decide = [&](std::string reason, plan::PatchMesh *pm = nullptr) {
+            d.reason = std::move(reason);
+            d.cells = pm ? pm->quads.size() : 0;
+            d.disposition =
+                pm ? plan::PatchDisposition::Accepted : plan::PatchDisposition::Triangles;
+            out.decisions.push_back(d);
+        };
+        if (region.isBackground || region.automaticCandidate) {
+            decide("Background and automatic candidate regions get no Legacy patch.");
+            continue;
+        }
+        if (rings[i].size() < 3) {
+            decide("region ring has fewer than 3 vertices");
+            continue;
+        }
+        if (o.cells == CellPlan::Triangles || region.mode == plan::QuadRegionMode::TrianglesOnly) {
+            decide(o.cells == CellPlan::Triangles ? "global triangles-only mode"
+                                                  : "triangles requested");
+            continue;
+        }
+        const auto ring = plan::normalizeRingCCW(plan::Polygon(rings[i]));
+        plan::Vector<int> corners;
+        if (plan::classifyQuadRegion(ring, &corners) != plan::QuadRegionMode::Mapped ||
+            corners.size() != 4) {
+            decide("not four-sided, so triangles inside (split it into four-sided pieces for "
+                   "quads)");
+            continue;
+        }
+        plan::Text error;
+        auto pm = region.directionalSpacing
+                      ? plan::makeMappedPatch(ring, corners, region.hAlong, region.hAcross,
+                                              region.mappedAlongAngleDeg, region.tag, &error)
+                      : plan::makeMappedPatch(ring, corners,
+                                              region.spacing > 0 ? region.spacing : minSizeOn(ring),
+                                              region.tag, &error);
+        plan::Polygon boundary;
+        if (error.empty())
+            boundary = plan::orderedPatchBoundary(pm, &error);
+        std::string err = error;
+        const std::vector<Point2> outline(boundary.begin(), boundary.end());
+        if (err.empty() && gate) {
+            for (const auto &cell : pm.quads) {
+                const Point2 center =
+                    (pm.xy[cell.v0] + pm.xy[cell.v1] + pm.xy[cell.v2] + pm.xy[cell.v3]) * .25;
+                for (const auto &mask : masks)
+                    if (mask.size() >= 3 && inRing(mask, center))
+                        err = "Local triangles-only region takes priority.";
+            }
+            if (err.empty())
+                err = plan::assessPlannedPatch(pm, *gate).reason;
+        }
+        if (err.empty())
+            err = stripMisfit(outline, regionOwner + int(i), domain, checker, nodes, patchRings,
+                              hMin);
+        if (!err.empty()) {
+            decide("no quads: " + err);
+            continue;
+        }
+        if (leaked && leaked->count(patchKey(outline, hMin))) {
+            decide("ring not watertight");
+            continue;
+        }
+        add(outline, true, -3);
+        patchRings.push_back(outline);
+        decide("Legacy mapped patch accepted.", &pm);
+        out.patches.push_back(std::move(pm));
+        out.regions.push_back(int(i));
+    }
+    return out;
+}
 // The desktop's streets and ditches (meshgenerator.cpp 2741-2848): facing pairs among the kept
 // terrain pieces become bank-pair quad strips, longest first. The obstacles are r's constraints,
 // region rings left as triangles, every patch ring and a cross 2 hMin wide at each node. A strip
@@ -1588,19 +1739,61 @@ std::size_t placeBankPairs(const JobRequest &r, const JobRequest &caller,
 }
 // The caller's floor size and nodes, shared by the conduit strips and the terrain lines and kept
 // for the expanded strip request, with the caller's request (its strip lines whole), which sizes
-// the bank-pair strips.
+// the bank-pair strips, the lines it would keep (the desktop's previewTerrainBreaklines()) that
+// PatchRouting::Unified protects, and PatchRouting::Legacy's region patches.
 struct FloorSize {
     double h = 0;
     std::vector<Point2> nodes;
     const JobRequest *caller = nullptr;
+    std::vector<std::vector<Point2>> preview;
+    const LegacyRegions *legacy = nullptr;
 };
+// One pass of runJob() (see runPasses()): whether its final attempt publishes the Completed
+// event, and for the Legacy pilot pass the terrain pieces that attempt kept (a loop closed) and
+// the planning region of each of its patches.
+struct Pass {
+    bool final = true;
+    std::vector<std::vector<Point2>> keptLines;
+    std::vector<int> patchRegions;
+};
+// The lines the job would keep before strip and patch placement, as the desktop's
+// previewTerrainBreaklines(): prepared against r at the minimum target (a loop closed), or all of
+// them without one.
+std::vector<std::vector<Point2>> previewLines(const JobRequest &r, Work &work)
+{
+    if (!(r.options.minimumTarget > 0))
+        return r.terrainLines;
+    std::vector<std::vector<Point2>> out;
+    for (const auto &piece : prepareTerrainLines(r, r.fixedPatches, nodesOf(r),
+                                                 r.options.minimumTarget, false, work)) {
+        out.push_back(piece.points);
+        if (piece.closed)
+            out.back().push_back(piece.points.front());
+    }
+    return out;
+}
+void publishCompleted(EventChannel *events, const JobReport &report)
+{
+    if (!events)
+        return;
+    Event event;
+    event.kind = EventKind::Completed;
+    event.stage = "complete";
+    event.status = report.status;
+    event.code = report.code;
+    event.message = report.message;
+    event.counts = report.counts;
+    event.percent = report.complete() ? 100 : -1;
+    event.severity = report.complete() ? Severity::Info : Severity::Error;
+    events->publish(std::move(event));
+}
 }
 
 static JobResult runAttempt(const JobRequest &request, const Providers &supplied,
                             EventChannel *events, int attempt, int *retryRegion,
                             std::string *retryReason, int *leakedPatch = nullptr,
                             const FloorSize *inherited = nullptr,
-                            std::set<PatchKey> *leakedPairs = nullptr)
+                            std::set<PatchKey> *leakedPairs = nullptr, Pass *thisPass = nullptr)
 {
     using namespace native_detail;
     Providers providers = supplied;
@@ -1623,6 +1816,10 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
     try {
         Work work(request.options.limits, providers.cancelled);
         auto record = detail::scopeExit([&] { report.work = work.used; });
+        if (thisPass) {
+            thisPass->keptLines.clear();
+            thisPass->patchRegions.clear();
+        }
         const auto &o = request.options;
         const auto &limits = o.limits;
         if (!request.metadata.unitsKnown)
@@ -1630,6 +1827,12 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         publish(EventKind::Stage, "preflight", 0);
         if (o.cells != CellPlan::Triangles && o.cells != CellPlan::AutomaticMixed)
             fail("unsupported_cell_plan", "Unknown cell plan.");
+        if (o.patchRouting != PatchRouting::Unified && o.patchRouting != PatchRouting::Legacy)
+            fail("option", "Unknown patch routing.");
+        if (o.patchRouting == PatchRouting::Legacy)
+            for (const auto &region : request.quadRegions)
+                if (region.requireMapped)
+                    fail("patch_routing", "Required mapped regions need unified patch routing.");
         if (request.points.size() < 3)
             fail("domain", "At least three source points and an outer path are required.");
         if (request.points.size() > limits.maxVertices ||
@@ -1738,6 +1941,12 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         if (!hasOuter)
             fail("domain", "An explicit outer path is required; no bounding box is inferred.");
         work.memory(request.points.size() * 256ull + sourceEdges * 128ull);
+        // The lines the job would keep, against the request as given (before strips): steps of
+        // the size field, and protected from Unified patches.
+        std::vector<std::vector<Point2>> preview;
+        if (!inherited && !request.terrainLines.empty() &&
+            (request.sizeField || o.patchRouting == PatchRouting::Unified))
+            preview = previewLines(request, work);
         std::shared_ptr<plan::SizeField> sizeField;
         if (request.sizeField) {
             plan::Vector<plan::ConstraintSegment> lines;
@@ -1772,18 +1981,8 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             // their steps. As the desktop dialog (previewTerrainBreaklines()): the lines prepared
             // against the request as given, before strips, at the minimum target; all of them
             // without one.
-            if (!request.terrainLines.empty() && o.minimumTarget > 0)
-                for (const auto &piece :
-                     prepareTerrainLines(request, request.fixedPatches, nodesOf(request),
-                                         o.minimumTarget, false, work)) {
-                    plan::Vector<Point2> step(piece.points);
-                    if (piece.closed)
-                        step.append(step.first());
-                    settings.steps.append(std::move(step));
-                }
-            else
-                for (const auto &line : request.terrainLines)
-                    settings.steps.append(plan::Vector<Point2>(line));
+            for (const auto &line : preview)
+                settings.steps.append(plan::Vector<Point2>(line));
             if (!sizeField->build(extent, lines, holes, pins, settings))
                 fail("size_field", "Native size field could not be built.");
             const auto prior = providers.maximumSize;
@@ -1810,13 +2009,27 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 fail("terrain_policy", "Invalid resolved footprint terrain tolerance.");
             return v;
         };
+        const bool legacyRegions =
+            o.patchRouting == PatchRouting::Legacy && !request.quadRegions.empty();
         FloorSize own;
         const FloorSize *callerFloor = inherited;
-        if (!callerFloor && (!request.stripWidths.empty() || !request.terrainLines.empty())) {
+        if (!callerFloor &&
+            (!request.stripWidths.empty() || !request.terrainLines.empty() || legacyRegions)) {
             own.nodes = nodesOf(request);
             own.h = floorSize(request, own.nodes, maximumSize);
             own.caller = &request;
+            own.preview = std::move(preview);
             callerFloor = &own;
+        }
+        // Legacy quad regions come before the conduit strips, as the desktop's: placed against
+        // the request as given (strip lines whole), the strips then keep clear of them.
+        LegacyRegions legacy;
+        if (legacyRegions && !inherited) {
+            const auto limits = patchLimits(request, providers, maximumSize, tolerance);
+            const bool gate = terrain && o.terrainPolicy.mode == TerrainToleranceMode::TargetSize;
+            legacy = placeLegacyRegions(request, maximumSize, own.nodes, own.h,
+                                        gate ? &limits : nullptr, leakedPairs, work);
+            own.legacy = &legacy;
         }
         if (!request.stripWidths.empty()) {
             // Conduit strips are placed once the size field, built from the whole lines as the
@@ -1824,14 +2037,16 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             // and nodes, for the terrain lines). A strip whose ring does not match its neighbors
             // is dropped and the job run again, as the desktop.
             const auto limits = patchLimits(request, providers, maximumSize, tolerance);
+            const std::vector<plan::PatchMesh> noPatches;
             std::set<std::size_t> leaked;
             for (int pass = 0;; ++pass) {
-                auto placed = placeConduitStrips(request, maximumSize, callerFloor->nodes,
-                                                 callerFloor->h, limits, leaked, work);
+                auto placed = placeConduitStrips(
+                    request, maximumSize, callerFloor->nodes, callerFloor->h, limits, leaked,
+                    callerFloor->legacy ? callerFloor->legacy->patches : noPatches, work);
                 placed.request.sizeField.reset();
                 int leak = -1;
                 auto inner = runAttempt(placed.request, providers, events, attempt, retryRegion,
-                                        retryReason, &leak, callerFloor, leakedPairs);
+                                        retryReason, &leak, callerFloor, leakedPairs, thisPass);
                 if (inner.report.code == "patch_interface" && leak >= int(placed.firstPatch) &&
                     pass < 63) {
                     leaked.insert(placed.runOfPatch[leak - placed.firstPatch]);
@@ -1874,7 +2089,14 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                                    !request.quadRegions.empty() || !request.fixedPatches.empty();
         if (planRequested) {
             publish(EventKind::Stage, "patch_planning", 2);
-            planned = preparePatches(request, providers, maximumSize, tolerance, work, 0);
+            const std::vector<std::vector<Point2>> noLines;
+            planned = preparePatches(
+                request, providers, maximumSize, tolerance, work, 0,
+                callerFloor && o.patchRouting == PatchRouting::Unified ? callerFloor->preview
+                                                                      : noLines,
+                callerFloor ? callerFloor->legacy : nullptr);
+            if (thisPass)
+                thisPass->patchRegions = planned.regions;
             report.plannedPatches = planned.patches.size();
             report.sharedSides = planned.sharedSides;
             report.planning.assign(planned.decisions.begin(),
@@ -1926,6 +2148,13 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 if (placed)
                     pieces = prepareTerrainLines(request, planned.patches, callerFloor->nodes,
                                                  callerFloor->h, true, work, &keptLines);
+            }
+            if (thisPass) {
+                for (const auto &piece : pieces) {
+                    thisPass->keptLines.push_back(piece.points);
+                    if (piece.closed)
+                        thisPass->keptLines.back().push_back(piece.points.front());
+                }
             }
             report.terrainLines = request.terrainLines.size();
             report.terrainLinesKept = pieces.size();
@@ -2574,14 +2803,17 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             const bool conforming = end - at == 2 || (end - at == 1 && outlineKeys.count(key));
             if (!conforming) {
                 const int region = planned.regions[patchBoundaryOwners[k]];
-                // A bank pair whose ring leaked: the attempt again without it (at most 64), as
-                // the desktop.
-                if (region == -2 && leakedPairs && leakedPairs->size() < 64) {
+                // A bank pair or a Legacy region patch whose ring leaked: the attempt again
+                // without it (at most 64), as the desktop.
+                const bool legacyPatch = o.patchRouting == PatchRouting::Legacy && region >= 0;
+                if ((region == -2 || legacyPatch) && leakedPairs && leakedPairs->size() < 64) {
                     const auto ring =
                         plan::orderedPatchBoundary(planned.patches[patchBoundaryOwners[k]]);
                     leakedPairs->insert(patchKey({ring.begin(), ring.end()}, callerFloor->h));
-                    throw Retry{-2,
-                                "A bank pair's ring is not watertight; meshing again without it."};
+                    throw Retry{-2, legacyPatch ? "A Legacy region patch's ring is not watertight; "
+                                                  "meshing again without it."
+                                                : "A bank pair's ring is not watertight; meshing "
+                                                  "again without it."};
                 }
                 if (region == -1 && leakedPatch)
                     *leakedPatch = patchBoundaryOwners[k];
@@ -2839,21 +3071,13 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         result.inputVertexToOutput.clear();
     }
     report.seconds = seconds(start);
-    if (events && *retryRegion == -1) {
-        Event event;
-        event.kind = EventKind::Completed;
-        event.stage = "complete";
-        event.status = report.status;
-        event.code = report.code;
-        event.message = report.message;
-        event.counts = report.counts;
-        event.percent = report.complete() ? 100 : -1;
-        event.severity = report.complete() ? Severity::Info : Severity::Error;
-        events->publish(std::move(event));
-    }
+    if (*retryRegion == -1 && (!thisPass || thisPass->final))
+        publishCompleted(events, report);
     return result;
 }
-JobResult runJob(const JobRequest &original, const Providers &providers, EventChannel *events)
+// One pass of the job: its attempts, each retry repairing or dropping the patch it blames.
+static JobResult runPasses(const JobRequest &original, const Providers &providers,
+                           EventChannel *events, Pass *thisPass)
 {
     const JobRequest *request = &original;
     std::optional<JobRequest> repaired;
@@ -2872,7 +3096,7 @@ JobResult runJob(const JobRequest &original, const Providers &providers, EventCh
         int region = -1;
         std::string reason;
         auto result = runAttempt(*request, providers, events, attempt, &region, &reason, nullptr,
-                                 nullptr, &leakedPairs);
+                                 nullptr, &leakedPairs, thisPass);
         result.report.planningRetries = attempt;
         if (region == -1) {
             for (auto &d : history)
@@ -2881,7 +3105,8 @@ JobResult runJob(const JobRequest &original, const Providers &providers, EventCh
             return result;
         }
         if (region == -2) {
-            // A bank pair's ring leaked (runAttempt recorded it): the same attempt without it.
+            // A bank pair's or Legacy region patch's ring leaked (runAttempt recorded it): the
+            // same attempt without it.
             diagnostic(reason);
             --attempt;
             continue;
@@ -2895,7 +3120,9 @@ JobResult runJob(const JobRequest &original, const Providers &providers, EventCh
         if (std::size_t(region) < repaired->quadRegions.size()) {
             auto &r = repaired->quadRegions[region];
             decision.source = r.tag;
-            decision.required = r.requireMapped || r.directionalSpacing;
+            // Legacy regions are never required: their patches fall back to triangles.
+            decision.required = original.options.patchRouting == PatchRouting::Unified &&
+                                (r.requireMapped || r.directionalSpacing);
             if (decision.required) {
                 const double size = r.spacing > 0 ? r.spacing : repaired->options.maximumSize;
                 r.spacing = size * .5;
@@ -2921,6 +3148,95 @@ JobResult runJob(const JobRequest &original, const Providers &providers, EventCh
     result.report.status = RunStatus::Infeasible;
     result.report.code = "patch_retry_limit";
     result.report.message = "Mixed interface retries exhausted.";
+    return result;
+}
+JobResult runJob(const JobRequest &original, const Providers &providers, EventChannel *events)
+{
+    const auto &o = original.options;
+    if (!o.automaticBlocks || o.patchRouting != PatchRouting::Legacy ||
+        o.cells != CellPlan::AutomaticMixed)
+        return runPasses(original, providers, events, nullptr);
+    // Legacy automatic blocks, as the desktop dialog's pilot pass (meshgenerationdialog.cpp
+    // 2537-2602): mesh without blocks, place blocks where that mesh is nearly uniform and no
+    // feature runs, and mesh again with them as quad regions; keep the first mesh when the second
+    // pass fails.
+    JobRequest request = original;
+    request.options.automaticBlocks = false;
+    Pass pilot;
+    pilot.final = false;
+    auto result = runPasses(request, providers, events, &pilot);
+    if (result.report.complete()) {
+        plan::Vector<plan::Vector<Point2>> blockers;
+        Box2 extent;
+        bool first = true;
+        for (const auto &path : request.paths) {
+            plan::Vector<Point2> line;
+            for (auto v : path.vertices)
+                line.append(request.points[v]);
+            if (closedPath(path) && !line.empty())
+                line.append(line.first());
+            if (path.kind == PathKind::Outer) {
+                const auto box = plan::Polygon(line).boundingRect();
+                extent = first ? box : extent.united(box);
+                first = false;
+            }
+            blockers.append(std::move(line));
+        }
+        for (const auto &line : pilot.keptLines)
+            blockers.append(plan::Vector<Point2>(line));
+        for (auto q : nodesOf(request))
+            blockers.append(plan::Vector<Point2>{q, q});
+        const double minCell = o.minimumTarget > 0 ? o.minimumTarget
+                                                   : .25 * o.maximumSize / o.stripSizeScale;
+        const double pitch =
+            std::max(4 * minCell, std::max(extent.width(), extent.height()) / 3000);
+        const auto &mesh = result.mesh;
+        plan::MeshResult pilotMesh;
+        pilotMesh.ok = true;
+        pilotMesh.vertices.borrow(
+            &mesh.vertices, mesh.vertices.size(), [](const void *p, std::size_t i) {
+                const auto &v = (*static_cast<const std::vector<Point3> *>(p))[i];
+                return plan::MeshVertex{{v.x, v.y}, v.z};
+            });
+        pilotMesh.triangles.borrow(
+            &mesh.cells, mesh.cells.size(), [](const void *p, std::size_t i) {
+                const auto &c = (*static_cast<const std::vector<Cell> *>(p))[i];
+                plan::MeshTriangle t;
+                t.v0 = c.vertices[0];
+                t.v1 = c.vertices[1];
+                t.v2 = c.vertices[2];
+                t.v3 = c.count == 4 ? int(c.vertices[3]) : -1;
+                return t;
+            });
+        plan::QuadBlockOptions options;
+        options.minSpacing = 2 * minCell;
+        options.maxBlocks = o.maximumAutomaticBlocks;
+        const auto blocks =
+            plan::placeQuadBlocks(plan::quadBlockGridFromMesh(pilotMesh, pitch, blockers), options);
+        if (!blocks.empty()) {
+            const auto callerRegions = request.quadRegions.size();
+            request.quadRegions.insert(request.quadRegions.end(), blocks.begin(), blocks.end());
+            auto second = runPasses(request, providers, events, &pilot);
+            if (second.report.complete() || second.report.status == RunStatus::Cancelled) {
+                const auto quadsBefore = result.report.counts.quads;
+                result = std::move(second);
+                if (result.report.complete()) {
+                    result.report.openBlocksEmbedded = std::count_if(
+                        pilot.patchRegions.begin(), pilot.patchRegions.end(),
+                        [&](int region) { return region >= int(callerRegions); });
+                    result.report.openBlockQuads = result.report.counts.quads - quadsBefore;
+                }
+            } else if (result.report.planning.size() < 256) {
+                plan::PatchDecision d;
+                d.source = "automatic blocks";
+                d.reason = "Open blocks dropped: " + second.report.message;
+                result.report.planning.push_back(d);
+            }
+        }
+        result.report.openBlocksPlaced = blocks.size();
+    }
+    result.report.resolvedOptions.automaticBlocks = o.automaticBlocks;
+    publishCompleted(events, result.report);
     return result;
 }
 

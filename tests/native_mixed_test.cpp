@@ -283,12 +283,273 @@ void conduitStrips()
     CHECK(runJob(bad).report.code == "strip_width");
 }
 
+// The desktop's two patch routings (meshgenerator.cpp 2527-2621) on a 200 by 100 domain, size 10,
+// floor (minimum target) 2. Legacy maps each four-sided region on its own at its spacing: the
+// square (80, 30)-(120, 70) at 10 is 4 by 4 quads of side 10; without a spacing the smallest size
+// along its ring, 12.2 / 1.22 = 10, gives the same. A parallelogram whose corners turn 63.4 and
+// 116.6 degrees is not four-sided by classifyQuadRegion (90 +- 25), so triangles, but the joint
+// planner (four turns over 30 degrees) maps it. Two squares sharing the side x = 80 crowd each
+// other's ring (0 < 2 apart): Legacy refuses both, the planner shares the side.
+JobRequest routingRequest(PatchRouting routing, std::vector<std::vector<Point2>> rings,
+                          double h = 10)
+{
+    JobRequest r;
+    r.points = {{0, 0}, {200, 0}, {200, 100}, {0, 100}};
+    r.paths = {{{0, 1, 2, 3}, PathKind::Outer}};
+    r.options.cells = CellPlan::AutomaticMixed;
+    r.options.maximumSize = 10;
+    r.options.minimumTarget = 2;
+    r.options.strictSizing = false;
+    r.options.patchRouting = routing;
+    for (const auto &ring : rings) {
+        plan::QuadRegion q;
+        q.ring = plan::Polygon(ring);
+        q.spacing = h;
+        r.quadRegions.push_back(q);
+    }
+    return r;
+}
+JobResult completed(const JobRequest &r)
+{
+    auto result = runJob(r);
+    if (!result.report.complete())
+        throw std::runtime_error(result.report.code + ": " + result.report.message);
+    CHECK(validateMesh(result.mesh).complete() && result.report.constraintAuditPassed);
+    return result;
+}
+void patchRouting()
+{
+    const std::vector<Point2> square = {{80, 30}, {120, 30}, {120, 70}, {80, 70}};
+    auto result = completed(routingRequest(PatchRouting::Legacy, {square}));
+    CHECK(result.report.counts.quads == 16 && result.report.plannedPatches == 1);
+    const auto *d = decision(result, "region:0");
+    CHECK(d && d->disposition == plan::PatchDisposition::Accepted && d->cells == 16 &&
+          d->reason == "Legacy mapped patch accepted.");
+    for (const auto &c : result.mesh.cells)
+        if (c.count == 4)
+            for (int k = 0; k < 4; ++k) {
+                const auto v = result.mesh.vertices[c.vertices[k]];
+                CHECK(v.x == 80 + 10 * std::round((v.x - 80) / 10) && v.x >= 80 && v.x <= 120);
+                CHECK(v.y == 30 + 10 * std::round((v.y - 30) / 10) && v.y >= 30 && v.y <= 70);
+            }
+    // The patch's boundary is the region's outline: one Region path of its 16 stations.
+    int outlines = 0;
+    for (const auto &p : result.mesh.paths)
+        if (p.kind == PathKind::Region) {
+            ++outlines;
+            CHECK(p.closed && p.vertices.size() == 16);
+        }
+    CHECK(outlines == 1);
+    auto derived = routingRequest(PatchRouting::Legacy, {square}, 0);
+    derived.options.maximumSize = 12.2;
+    derived.options.stripSizeScale = 1.22;
+    CHECK(completed(derived).report.counts.quads == 16);
+    // The ring's size is at least the floor: 2.44 / 1.22 = 2 is raised to the minimum target 2.4,
+    // round(40 / 2.4) = 17 quads a side.
+    derived.options.maximumSize = 2.44;
+    derived.options.minimumTarget = 2.4;
+    CHECK(completed(derived).report.counts.quads == 17 * 17);
+    const std::vector<Point2> skewed = {{60, 30}, {120, 30}, {140, 70}, {80, 70}};
+    result = completed(routingRequest(PatchRouting::Legacy, {skewed}));
+    CHECK(result.report.counts.quads == 0);
+    CHECK(decision(result, "region:0")->reason ==
+          "not four-sided, so triangles inside (split it into four-sided pieces for quads)");
+    result = completed(routingRequest(PatchRouting::Unified, {skewed}));
+    CHECK(result.report.counts.quads > 0 &&
+          decision(result, "region:0")->disposition == plan::PatchDisposition::Accepted);
+    const std::vector<Point2> left = {{40, 30}, {80, 30}, {80, 70}, {40, 70}};
+    result = completed(routingRequest(PatchRouting::Legacy, {left, square}));
+    CHECK(result.report.counts.quads == 0);
+    for (const char *source : {"region:0", "region:1"})
+        CHECK(decision(result, source)->reason ==
+              "no quads: it crosses or crowds another constraint or strip (keep a minimum cell "
+              "size apart)");
+    result = completed(routingRequest(PatchRouting::Unified, {left, square}));
+    CHECK(result.report.counts.quads == 32 && result.report.sharedSides >= 1);
+    // A node inside, triangles requested or triangles only; a required region needs Unified.
+    auto node = routingRequest(PatchRouting::Legacy, {square});
+    node.points.push_back({100, 50});
+    CHECK(decision(completed(node), "region:0")->reason == "no quads: a node lies inside it");
+    auto local = routingRequest(PatchRouting::Legacy, {square});
+    local.quadRegions[0].mode = plan::QuadRegionMode::TrianglesOnly;
+    CHECK(decision(completed(local), "region:0")->reason == "triangles requested");
+    local.quadRegions[0].mode = plan::QuadRegionMode::Auto;
+    local.options.cells = CellPlan::Triangles;
+    result = completed(local);
+    CHECK(result.report.counts.quads == 0 &&
+          decision(result, "region:0")->reason == "global triangles-only mode");
+    // The patch gate (limits and triangles-only masks) applies only with a footprint-scaled terrain
+    // tolerance, as the desktop's Legacy with terrainToleranceForFootprint: a terrain bound of 1
+    // over a tolerance of 0.1 refuses the patch then, and not with the constant tolerance.
+    auto gated = routingRequest(PatchRouting::Legacy, {square});
+    gated.options.terrainTolerance = .1;
+    Providers rough;
+    rough.elevation = [](double, double) { return 0.; };
+    rough.terrainWitness = [](const Point2 *, const double *, Point2 *) { return 0.; };
+    rough.terrainBound = [](const Point2 *, const double *) { return 1.; };
+    result = runJob(gated, rough);
+    CHECK(result.report.complete() && result.report.counts.quads == 16);
+    gated.options.terrainPolicy.mode = TerrainToleranceMode::TargetSize;
+    result = runJob(gated, rough);
+    CHECK(result.report.complete() && result.report.counts.quads == 0);
+    CHECK(decision(result, "region:0")->reason ==
+          "no quads: Mapped cell exceeds the terrain error tolerance.");
+    // A transition retry blaming a Legacy region drops it to triangles, directional or not: with a
+    // ratio of 1.5 the 10-unit quads beside the triangles exceed it.
+    auto directional = routingRequest(PatchRouting::Legacy, {square});
+    directional.quadRegions[0].directionalSpacing = true;
+    directional.quadRegions[0].hAlong = directional.quadRegions[0].hAcross = 10;
+    directional.options.strictSizing = true;
+    directional.options.adjacentRatio = 1.5;
+    result = runJob(directional);
+    bool retried = false;
+    for (const auto &d : result.report.planning)
+        if (d.region == 0 && d.repairRounds == 1)
+            retried = d.disposition == plan::PatchDisposition::Triangles && !d.required;
+    CHECK(result.report.complete() && retried && result.report.planningRetries == 1 &&
+          result.report.counts.quads == 0);
+    auto required = routingRequest(PatchRouting::Legacy, {square});
+    required.quadRegions[0].requireMapped = true;
+    CHECK(runJob(required).report.code == "patch_routing");
+    required.options.patchRouting = PatchRouting(7);
+    CHECK(runJob(required).report.code == "option");
+}
+// Strips and region patches (the conduit test's strip: width 6 along y = 50, ring y 47 to 53).
+// Legacy places the region first, as the desktop, against the whole strip line; the strip then
+// keeps a floor size (2) from it. A region from y = 55 (40 by 30 at 5: 8 by 6 quads) leaves the
+// strip 2 clear: both placed in both routings. From y = 54 (31 high: 8 by round(6.2) = 6) it
+// crowds the strip ring (1 apart): the strip is refused, the region kept. Around a short strip
+// line (70 to 130) with its end nodes, Legacy refuses the region (a node inside) before the strip,
+// which is placed; Unified places the strip and the planner then refuses the region.
+void stripsAndRegions()
+{
+    for (auto routing : {PatchRouting::Legacy, PatchRouting::Unified}) {
+        auto r = stripRequest();
+        r.options.patchRouting = routing;
+        plan::QuadRegion region;
+        region.ring = {{60, 55}, {100, 55}, {100, 85}, {60, 85}};
+        region.spacing = 5;
+        r.quadRegions = {region};
+        auto result = completed(r);
+        CHECK(decision(result, "region:0")->cells == 48 && result.report.stripsPlaced == 1);
+        r.quadRegions[0].ring = {{60, 54}, {100, 54}, {100, 85}, {60, 85}};
+        result = completed(r);
+        CHECK(result.report.stripsPlaced == 0 &&
+              decision(result, "conduit:3")->reason.find("crowds another constraint") !=
+                  std::string::npos);
+        CHECK(decision(result, "region:0")->disposition == plan::PatchDisposition::Accepted);
+        if (routing == PatchRouting::Legacy)
+            CHECK(decision(result, "region:0")->cells == 48 && result.report.counts.quads == 48);
+        auto inside = r;
+        inside.points[4] = {70, 50};
+        inside.points[5] = {130, 50};
+        inside.quadRegions[0].ring = {{50, 35}, {150, 35}, {150, 65}, {50, 65}};
+        result = completed(inside);
+        CHECK(result.report.stripsPlaced == 1 &&
+              decision(result, "region:0")->disposition == plan::PatchDisposition::Triangles);
+        if (routing == PatchRouting::Legacy)
+            CHECK(decision(result, "region:0")->reason == "no quads: a node lies inside it");
+    }
+}
+// Legacy automatic blocks, as the desktop dialog's pilot pass: a 400 by 400 square at size 10
+// meshed without blocks, blocks placed on that mesh's grid (pitch max(4 * 2.5, 400 / 3000) = 10,
+// minimum spacing 5) and meshed again as quad regions. The same steps through the public API give
+// the same mesh. Block spacings are size bands (1.3^9 = 10.6 here), so with strict sizing the
+// second pass is refused and the first mesh kept. A line through the middle blocks its grid cells
+// and their neighbors: no quad comes within 10 of it.
+void pilotPass()
+{
+    JobRequest r;
+    r.points = {{0, 0}, {400, 0}, {400, 400}, {0, 400}};
+    r.paths = {{{0, 1, 2, 3}, PathKind::Outer}};
+    r.options.cells = CellPlan::AutomaticMixed;
+    r.options.automaticBlocks = true;
+    r.options.patchRouting = PatchRouting::Legacy;
+    r.options.maximumSize = 10;
+    r.options.strictSizing = false;
+    const auto result = completed(r);
+    const auto &report = result.report;
+    CHECK(report.openBlocksPlaced > 0 && report.openBlocksEmbedded == report.openBlocksPlaced);
+    CHECK(report.openBlockQuads == report.counts.quads && report.counts.quads > 0);
+    CHECK(report.resolvedOptions.automaticBlocks);
+    // The dialog's steps through the public API: pitch max(4m, 400 / 3000), minimum spacing 2m,
+    // m the minimum target or a quarter of maximumSize / stripSizeScale: 2.5 (pitch 10) for
+    // 10 / 1 and 12.2 / 1.22, 0.25 (pitch 1) for a minimum target of 0.25.
+    auto oracle = [&](JobRequest pilot, double pitch, double minSpacing) {
+        const auto viaJob = completed(pilot);
+        auto plain = pilot;
+        plain.options.automaticBlocks = false;
+        const auto first = completed(plain);
+        CHECK(first.report.counts.quads == 0 && first.report.openBlocksPlaced == 0);
+        plan::MeshResult mesh;
+        mesh.vertices.borrow(&first.mesh.vertices, first.mesh.vertices.size(),
+                             [](const void *p, std::size_t i) {
+                                 const auto &v = (*static_cast<const std::vector<Point3> *>(p))[i];
+                                 return plan::MeshVertex{{v.x, v.y}, v.z};
+                             });
+        mesh.triangles.borrow(&first.mesh.cells, first.mesh.cells.size(),
+                              [](const void *p, std::size_t i) {
+                                  const auto &c = (*static_cast<const std::vector<Cell> *>(p))[i];
+                                  plan::MeshTriangle t;
+                                  t.v0 = c.vertices[0];
+                                  t.v1 = c.vertices[1];
+                                  t.v2 = c.vertices[2];
+                                  return t;
+                              });
+        plan::QuadBlockOptions options;
+        options.minSpacing = minSpacing;
+        options.maxBlocks = 4096;
+        const auto blocks = plan::placeQuadBlocks(
+            plan::quadBlockGridFromMesh(mesh, pitch,
+                                        {{{0, 0}, {400, 0}, {400, 400}, {0, 400}, {0, 0}}}),
+            options);
+        CHECK(blocks.size() == std::ptrdiff_t(viaJob.report.openBlocksPlaced) && !blocks.empty());
+        auto second = plain;
+        second.quadRegions.assign(blocks.begin(), blocks.end());
+        const auto manual = completed(second);
+        CHECK(manual.report.counts.quads == viaJob.report.counts.quads &&
+              manual.mesh.vertices.size() == viaJob.mesh.vertices.size());
+        return first;
+    };
+    const auto first = oracle(r, 10, 5);
+    auto scaled = r;
+    scaled.options.maximumSize = 12.2;
+    scaled.options.stripSizeScale = 1.22;
+    oracle(scaled, 10, 5);
+    auto fine = r;
+    fine.options.minimumTarget = .25;
+    oracle(fine, 1, .5);
+    auto strict = r;
+    strict.options.strictSizing = true;
+    const auto kept = completed(strict);
+    CHECK(kept.report.counts.quads == 0 && kept.report.openBlocksPlaced == report.openBlocksPlaced);
+    CHECK(kept.report.openBlocksEmbedded == 0 && kept.report.openBlockQuads == 0);
+    CHECK(kept.mesh.cells.size() == first.mesh.cells.size());
+    CHECK(decision(kept, "automatic blocks")->reason.find("Open blocks dropped") == 0);
+    auto crossed = r;
+    crossed.points.insert(crossed.points.end(), {{20, 200}, {380, 200}});
+    crossed.paths.push_back({{4, 5}, PathKind::Line});
+    const auto avoided = completed(crossed);
+    CHECK(avoided.report.openBlocksEmbedded > 0);
+    for (const auto &c : avoided.mesh.cells)
+        if (c.count == 4)
+            for (int k = 0; k < 4; ++k)
+                CHECK(std::abs(avoided.mesh.vertices[c.vertices[k]].y - 200) >= 10);
+    // Unified ignores the pilot pass: its blocks are planned tiles.
+    auto unified = r;
+    unified.options.patchRouting = PatchRouting::Unified;
+    CHECK(completed(unified).report.openBlocksPlaced == 0);
+}
+
 int main()
 {
     try {
         fieldGridBounds();
         latticeSeeding();
         conduitStrips();
+        patchRouting();
+        stripsAndRegions();
+        pilotPass();
         auto r = request();
         r.quadRegions = {region(4, 4, 16, 16, 3)};
         auto result = runJob(r);

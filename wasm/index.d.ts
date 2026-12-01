@@ -79,6 +79,14 @@ export interface MeshRequest {
     retainInputMapping?: boolean;  // default true: fills sourceVertex
     coarseningOrder?: "legacyFlatness" | "resolutionAware";
     cells?: "triangles" | "automaticMixed";
+    /**
+     * The desktop's patch routing (default "unified"). "unified": quad regions, fixed patches and automatic blocks are
+     * planned jointly after the conduit strips, kept off the terrain lines the job would keep. "legacy": each four-sided
+     * quad region becomes one mapped patch on its own, before the strips (a region a line crosses keeps its quads and the
+     * line is cut back); `requireMapped` regions are refused; automatic blocks come from a first, blockless mesh, which is
+     * kept when the second pass with them fails (`openBlocksPlaced`, `openBlocksEmbedded`, `openBlockQuads`).
+     */
+    patchRouting?: "unified" | "legacy";
     automaticBlocks?: boolean;      // automatic open-area quad blocks while planning (default false)
     /**
      * Streets and ditches, as the desktop's "Quads between facing break lines" (default false): two kept terrain line
@@ -98,6 +106,8 @@ export interface MeshReport {
   plannedPatches: number; planningRetries: number; inserted: number; removed: number; latticeSeeds: number; stripsPlaced: number; stripsDropped: number;
   /** Bank-pair strips placed between facing terrain lines, and facing pairs whose strip did not fit (see planning). */
   breaklineStrips: number; breaklineStripsDropped: number;
+  /** Legacy automatic blocks: blocks placed on the first mesh, of those meshed as quads by the second pass, and its added quads. */
+  openBlocksPlaced: number; openBlocksEmbedded: number; openBlockQuads: number;
   /** Terrain lines given, pieces kept (a line cut around a constraint gives several) and lines with no piece kept. */
   terrainLines: number; terrainLinesKept: number; terrainLinesDropped: number;
   belowMinimum: number; edgeConflicts: number; sizeConflicts: number; transitionConflicts: number;

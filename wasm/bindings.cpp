@@ -111,6 +111,10 @@ void applyOptions(meshkit::JobOptions& o, const val& options)
     if (cells == "automaticMixed") o.cells = meshkit::CellPlan::AutomaticMixed;
     else if (cells == "triangles" || cells.empty()) o.cells = meshkit::CellPlan::Triangles;
     else throw std::invalid_argument("Unknown cells plan " + cells);
+    const auto routing = stringOption(options, "patchRouting");
+    if (routing == "legacy") o.patchRouting = meshkit::PatchRouting::Legacy;
+    else if (routing == "unified" || routing.empty()) o.patchRouting = meshkit::PatchRouting::Unified;
+    else throw std::invalid_argument("Unknown patchRouting " + routing);
     o.automaticBlocks = boolOption(options, "automaticBlocks", o.automaticBlocks);
     o.quadsBetweenBreaklines = boolOption(options, "quadsBetweenBreaklines", o.quadsBetweenBreaklines);
     o.maximumAutomaticBlocks = intOption(options, "maximumAutomaticBlocks", o.maximumAutomaticBlocks, 1, 100000);
@@ -266,6 +270,9 @@ val reportObject(const meshkit::JobReport& r)
     out.set("stripsDropped", static_cast<double>(r.stripsDropped));
     out.set("breaklineStrips", static_cast<double>(r.breaklineStrips));
     out.set("breaklineStripsDropped", static_cast<double>(r.breaklineStripsDropped));
+    out.set("openBlocksPlaced", static_cast<double>(r.openBlocksPlaced));
+    out.set("openBlocksEmbedded", static_cast<double>(r.openBlocksEmbedded));
+    out.set("openBlockQuads", static_cast<double>(r.openBlockQuads));
     out.set("terrainLines", static_cast<double>(r.terrainLines));
     out.set("terrainLinesKept", static_cast<double>(r.terrainLinesKept));
     out.set("terrainLinesDropped", static_cast<double>(r.terrainLinesDropped));

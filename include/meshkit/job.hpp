@@ -18,6 +18,16 @@ enum class CellPlan : std::uint8_t { Triangles, AutomaticMixed };
 /// @brief Jointly planned mapped quad patches (plus optional automatic blocks) with triangle
 ///        infill.
 
+/** @brief How runJob() places quad regions and automatic blocks (JobOptions::patchRouting). */
+enum class PatchRouting : std::uint8_t { Unified, Legacy };
+/// @var PatchRouting::Unified
+/// @brief The desktop's "Unified patch planning" (the default): quad regions, fixed patches and
+///        automatic blocks are planned jointly (plan::planQuadRegions()) after the conduit strips.
+/// @var PatchRouting::Legacy
+/// @brief The desktop's "Legacy patch routing": each four-sided quad region becomes one mapped
+///        patch on its own before the conduit strips, and automatic blocks come from a first,
+///        blockless mesh (see JobOptions::patchRouting).
+
 /**
  * @brief Point that assigns a region id to the constrained component containing it.
  *
@@ -137,6 +147,42 @@ struct JobOptions {
     bool automaticBlocks = false;
     int maximumAutomaticBlocks = 4096; ///< Cap on automatic block tiles; default 4096.
     /**
+     * @brief How quad regions and automatic blocks are placed, as the desktop generator's two
+     * routings; default PatchRouting::Unified. Fixed patches and conduit strips are placed the
+     * same way under both, and terrain lines are prepared after every patch.
+     *
+     * Unified: conduit strips first, then the joint planner, which is also given the terrain lines
+     * the job would keep before the strips (the desktop's previewTerrainBreaklines(); see
+     * JobRequest::terrainLines) as protected lines and as automatic-block blockers, so a region or
+     * block they cross falls back to triangles.
+     *
+     * Legacy (meshgenerator.cpp's non-unified region loop): before the conduit strips, each quad
+     * region in order (not a background or automatic candidate, a ring of three or more points,
+     * quads allowed and not TrianglesOnly) becomes one plan::makeMappedPatch() on its CCW ring when
+     * plan::classifyQuadRegion() finds exactly four corners: at its spacing, else the smallest size
+     * (size bound / stripSizeScale, at least the floor size) at quarter steps along its ring, or at
+     * hAlong and hAcross with directionalSpacing. The patch is kept when its ring lies in the
+     * domain, a floor size clear of every other path, quad region ring, fixed patch and kept patch,
+     * with no node, other constraint or patch inside (the conduit strips' rule), and, only with a
+     * TerrainToleranceMode::TargetSize terrain policy, when it holds no TrianglesOnly region's cell
+     * center and passes the patch limits. Otherwise the region gets triangles and its ring stays a
+     * constraint; a kept patch's boundary replaces the ring. Terrain lines do not refuse a region:
+     * they are cut back from its patch. The conduit strips then keep clear of the kept patches. A
+     * required region (QuadRegion::requireMapped) fails the job (code "patch_routing"), as the
+     * desktop, and a patch whose interface does not conform or that a transition retry blames falls
+     * back to triangles. With automaticBlocks and CellPlan::AutomaticMixed, as the desktop dialog's
+     * pilot pass, the job is meshed without blocks first; plan::placeQuadBlocks()
+     * (maximumAutomaticBlocks blocks at most, spacing at least 2m) then places blocks on
+     * plan::quadBlockGridFromMesh() of that mesh, at pitch max(4m, the domain extent / 3000) with
+     * the domain and hole rings, the other paths, the kept terrain lines and the nodes as blockers
+     * (m the minimum target, else a quarter of maximumSize / stripSizeScale). When any is placed
+     * the job is meshed again with them as quad regions, and the first mesh is returned when that
+     * fails. A block's spacing is its size band's (powers of 1.3), up to 30 % above the size bound,
+     * which the desktop accepts: with strictSizing such a second pass fails.
+     * JobReport::openBlocksPlaced, openBlocksEmbedded and openBlockQuads count them.
+     */
+    PatchRouting patchRouting = PatchRouting::Unified;
+    /**
      * @brief Smallest lattice spacing (XY units), finite and >= 0; 0 (default) disables lattice
      * seeding. When positive, before refinement one hexagonal lattice per size band [s, 2s),
      * s = latticeSpacing * 2^k, seeds the triangulation: a point is kept where the size bound,
@@ -244,8 +290,9 @@ struct JobRequest {
      * points are skipped.
      *
      * As the desktop, after every quad patch is placed (conduit strips, fixed patches, quad region
-     * patches and automatic blocks, which therefore win over the lines and are planned without
-     * them), each line (longest first) is cut back to where every point lies at least
+     * patches and automatic blocks, which therefore win over the lines; under
+     * PatchRouting::Unified the planner keeps its patches off the preview lines described below),
+     * each line (longest first) is cut back to where every point lies at least
      * D = h + 2s + 2dev from the other paths, quad region rings, patch boundaries, nodes (points on
      * no path, or marked) and the lines already kept, and at least three quarters of an edge's
      * length from each patch boundary edge, inside the domain and outside holes and patches.
@@ -255,10 +302,11 @@ struct JobRequest {
      * (Douglas-Peucker, then points closer than h dropped), split where it folds back (an angle
      * under 30 degrees), and kept when at least JobOptions::minimumTerrainLineLength long and
      * h / 4 clear of everything else and of itself. A kept piece becomes a PathKind::Terrain path
-     * with marker 0: constrained, delivered as edges, but no region barrier. With #sizeField the
-     * lines the job would keep before strip and patch placement (prepared at the minimum target,
-     * or all lines when it is 0, as the desktop's previewTerrainBreaklines()) are added to its
-     * SizeFieldOptions::steps. With JobOptions::quadsBetweenBreaklines, facing pieces may become
+     * with marker 0: constrained, delivered as edges, but no region barrier. The lines the job
+     * would keep before strip and patch placement (prepared at the minimum target, or all lines
+     * when it is 0, as the desktop's previewTerrainBreaklines()) are added to the
+     * SizeFieldOptions::steps of #sizeField and, under PatchRouting::Unified, protect the planned
+     * patches. With JobOptions::quadsBetweenBreaklines, facing pieces may become
      * bank-pair strips, and the lines are then prepared again around them. JobReport counts the
      * lines given, the pieces kept and the lines dropped.
      */
@@ -397,6 +445,15 @@ struct JobReport : OperationReport {
      * reasons.
      */
     std::uint64_t breaklineStrips = 0, breaklineStripsDropped = 0;
+    /**
+     * @var openBlocksPlaced
+     * @brief Blocks the Legacy pilot pass placed on its first mesh (JobOptions::patchRouting).
+     * @var openBlocksEmbedded
+     * @brief Of those, blocks meshed as quads by the second pass; 0 when the first mesh was kept.
+     * @var openBlockQuads
+     * @brief Quads the second pass delivered beyond the first mesh's; 0 when the first was kept.
+     */
+    std::uint64_t openBlocksPlaced = 0, openBlocksEmbedded = 0, openBlockQuads = 0;
     /**
      * @var terrainLines
      * @brief Lines in JobRequest::terrainLines.

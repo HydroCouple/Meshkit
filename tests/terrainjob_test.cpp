@@ -254,15 +254,39 @@ void selfAndPatch()
     CHECK(result.report.counts.quads == 4);
     CHECK(result.report.terrainLinesKept == 0 && result.report.terrainLinesDropped == 1);
 }
-// Quad patches win over terrain lines, as the desktop places them first. A mapped region
-// (80, 30)-(120, 70) at spacing 10 crossed by a line along y = 50 keeps its 16 quads; the line
-// keeps three quarters of an edge (7.5) from the patch's edges, more than D = 5.5: pieces 20-72
-// and 128-180 (104 long); the run 88-112, clear of the edges, starts inside the patch: dropped.
-// Automatic open blocks crossed by a line are planned as without it, the line kept off them.
+// A mapped region (80, 30)-(120, 70) at spacing 10 crossed by a line along y = 50, under the
+// desktop's two routings. Legacy places the patch before the lines: it keeps its 16 quads, and the
+// line keeps three quarters of an edge (7.5) from the patch's edges, more than D = 5.5: pieces
+// 20-72 and 128-180 (104 long); the run 88-112, clear of the edges, starts inside the patch:
+// dropped. Unified gives the planner the line the job would keep before the patches (cut back D
+// from the region's ring: 20-74, 86-114 and 126-180); its middle piece crosses the region, which
+// falls back to triangles, and the three pieces are kept (136 long). Automatic open blocks keep off
+// a line in both: Unified's planner masks the line it protects, Legacy's pilot pass the line its
+// first mesh kept.
+double terrainLength(const JobResult &result, double y0, std::initializer_list<double> runs)
+{
+    double length = 0;
+    for (const auto &p : result.mesh.paths)
+        if (p.kind == PathKind::Terrain)
+            for (std::size_t k = 0; k + 1 < p.vertices.size(); ++k) {
+                const auto a = result.mesh.vertices[p.vertices[k]],
+                           b = result.mesh.vertices[p.vertices[k + 1]];
+                CHECK(std::abs(a.y - y0) < 1e-9 && std::abs(b.y - y0) < 1e-9);
+                for (double x : {a.x, b.x}) {
+                    bool in = false;
+                    for (auto run = runs.begin(); run != runs.end(); run += 2)
+                        in |= x > *run - 1e-9 && x < *(run + 1) + 1e-9;
+                    CHECK(in);
+                }
+                length += std::hypot(b.x - a.x, b.y - a.y);
+            }
+    return length;
+}
 void patchesFirst()
 {
     auto r = domain();
     r.options.cells = CellPlan::AutomaticMixed;
+    r.options.patchRouting = PatchRouting::Legacy;
     plan::QuadRegion region;
     region.ring = {{80, 30}, {120, 30}, {120, 70}, {80, 70}};
     region.spacing = 10;
@@ -272,19 +296,13 @@ void patchesFirst()
     CHECK(result.report.counts.quads == 16);
     CHECK(result.report.terrainLines == 1 && result.report.terrainLinesKept == 2 &&
           result.report.terrainLinesDropped == 0);
-    auto onLine = [](double x, double y) { return std::abs(y - 50) < 1e-9 && x > 1 && x < 199; };
-    double length = 0;
-    for (const auto &p : result.mesh.paths)
-        if (p.kind == PathKind::Terrain)
-            for (std::size_t k = 0; k + 1 < p.vertices.size(); ++k) {
-                const auto a = result.mesh.vertices[p.vertices[k]],
-                           b = result.mesh.vertices[p.vertices[k + 1]];
-                CHECK(onLine(a.x, a.y) && onLine(b.x, b.y));
-                for (double x : {a.x, b.x})
-                    CHECK((x > 20 - 1e-9 && x < 72 + 1e-9) || (x > 128 - 1e-9 && x < 180 + 1e-9));
-                length += std::hypot(b.x - a.x, b.y - a.y);
-            }
-    CHECK(std::abs(length - 104) < 1e-9);
+    CHECK(std::abs(terrainLength(result, 50, {20, 72, 128, 180}) - 104) < 1e-9);
+    r.options.patchRouting = PatchRouting::Unified;
+    result = run(r);
+    CHECK(result.report.counts.quads == 0 && result.report.planning.size() == 1 &&
+          result.report.planning[0].disposition == plan::PatchDisposition::Triangles);
+    CHECK(result.report.terrainLinesKept == 3);
+    CHECK(std::abs(terrainLength(result, 50, {20, 74, 86, 114, 126, 180}) - 136) < 1e-9);
     JobRequest open;
     open.points = {{0, 0}, {400, 0}, {400, 400}, {0, 400}};
     open.paths = {{{0, 1, 2, 3}, PathKind::Outer}};
@@ -292,35 +310,22 @@ void patchesFirst()
     open.options.automaticBlocks = true;
     open.options.maximumSize = 10;
     open.options.strictSizing = false;
-    auto crossed = open;
-    crossed.terrainLines = {dense({20, 200}, {380, 200}, 1)};
-    const auto blocks = run(open), withLine = run(crossed);
-    CHECK(blocks.report.counts.quads > 0 &&
-          withLine.report.counts.quads == blocks.report.counts.quads);
-    CHECK(withLine.report.terrainLines == 1);
-    std::vector<char> onQuad(withLine.mesh.vertices.size(), 0);
-    for (const auto &c : withLine.mesh.cells)
-        if (c.count == 4)
-            for (int k = 0; k < 4; ++k)
-                onQuad[c.vertices[k]] = 1;
-    for (const auto &p : withLine.mesh.paths)
-        if (p.kind == PathKind::Terrain)
-            for (auto v : p.vertices) {
-                CHECK(!onQuad[v]);
-                const auto q = withLine.mesh.vertices[v];
-                for (const auto &c : withLine.mesh.cells) {
-                    if (c.count != 4)
-                        continue;
-                    bool inside = true;
-                    for (int k = 0; k < 4 && inside; ++k) {
-                        const auto a = withLine.mesh.vertices[c.vertices[k]],
-                                   b = withLine.mesh.vertices[c.vertices[(k + 1) % 4]];
-                        inside = (b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x) >= 0;
-                    }
-                    CHECK(!inside);
-                }
-            }
-    CHECK(withLine.report.terrainLinesKept >= 1);
+    for (auto routing : {PatchRouting::Unified, PatchRouting::Legacy}) {
+        open.options.patchRouting = routing;
+        auto crossed = open;
+        crossed.terrainLines = {dense({20, 200}, {380, 200}, 1)};
+        const auto blocks = run(open), withLine = run(crossed);
+        auto nearest = [](const JobResult &result) {
+            double d = std::numeric_limits<double>::infinity();
+            for (const auto &c : result.mesh.cells)
+                if (c.count == 4)
+                    for (int k = 0; k < 4; ++k)
+                        d = std::min(d, std::abs(result.mesh.vertices[c.vertices[k]].y - 200));
+            return d;
+        };
+        CHECK(withLine.report.counts.quads > 0 && nearest(blocks) < 10 && nearest(withLine) >= 10);
+        CHECK(withLine.report.terrainLines == 1 && withLine.report.terrainLinesKept >= 1);
+    }
 }
 // Streets and ditches (JobOptions::quadsBetweenBreaklines), as the desktop generator's facing
 // break-line pairs. A street: curbs along y = 44 and y = 52 from x = 30 to 170, points every 1

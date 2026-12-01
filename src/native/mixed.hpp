@@ -55,6 +55,20 @@ inline bool closedPath(const Path &p)
 {
     return p.closed || (p.kind != PathKind::Line && p.kind != PathKind::Terrain);
 }
+/**
+ * @brief A ring without consecutive duplicate points and without its closing duplicate (the
+ * desktop generator's openRing, with exact comparison).
+ */
+inline std::vector<Point2> openRing(const plan::Polygon &ring)
+{
+    std::vector<Point2> out;
+    for (auto p : ring)
+        if (out.empty() || out.back() != p)
+            out.push_back(p);
+    if (out.size() > 1 && out.front() == out.back())
+        out.pop_back();
+    return out;
+}
 /** @brief Quad patches planned before triangulation, with the extra sources they need. */
 struct PreparedPatches {
     /// Fixed patches from the request, in order, then the planner's patches.
@@ -78,6 +92,16 @@ struct PreparedPatches {
      *  @brief Patch sides the joint planner matched to an already registered side. */
 };
 /**
+ * @brief Quad region patches placed by PatchRouting::Legacy before the conduit strips (job.cpp
+ * placeLegacyRegions()), handed to preparePatches() in place of the joint planner's.
+ */
+struct LegacyRegions {
+    std::vector<plan::PatchMesh> patches; ///< Kept patches, in region order.
+    std::vector<int> regions;             ///< Quad region index of each patch.
+    /// One decision per quad region, in region order.
+    std::vector<plan::PatchDecision> decisions;
+};
+/**
  * @brief Plan the request's fixed, authored and automatic quad patches before triangulation.
  *
  * Outer and hole paths become planning domains and holes, other paths constraint lines, and
@@ -94,6 +118,12 @@ struct PreparedPatches {
  * @param[in,out] work Budget charged for planner work and tiles; also gates the result's
  * workspace estimate.
  * @param[in] attempt Retry number; not used by this function.
+ * @param[in] protectedLines Polylines (a loop closed) the planner keeps its patches and the
+ * automatic blocks off: PatchRouting::Unified's preview terrain lines.
+ * @param[in] legacy PatchRouting::Legacy's region patches, or null. With PatchRouting::Legacy the
+ * planner gets no quad regions and places no automatic blocks; these patches follow the fixed
+ * ones, these decisions are returned, and a region with a patch is outlined by the patch's
+ * boundary instead of its ring.
  * @return Owned patches, sources and decisions.
  * @throws Stop on invalid input (`path_index`, `region_geometry`), an invalid or canceled
  * block grid (`planning_grid`), fixed quads in triangles-only mode (`quad_conflict`), planning
@@ -123,8 +153,11 @@ inline plan::PatchLimits patchLimits(const JobRequest &r, const Providers &p,
 inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
                                       const std::function<double(const Box2 &)> &maximumSize,
                                       const std::function<double(const Box2 &)> &tolerance,
-                                      Work &work, int attempt)
+                                      Work &work, int attempt,
+                                      const std::vector<std::vector<Point2>> &protectedLines = {},
+                                      const LegacyRegions *legacy = nullptr)
 {
+    const bool legacyRouting = r.options.patchRouting == PatchRouting::Legacy;
     PreparedPatches out;
     out.points = r.points;
     plan::QuadPlanningGeometry geometry;
@@ -142,6 +175,8 @@ inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
         else
             geometry.lines.append(polygon);
     }
+    for (const auto &line : protectedLines)
+        geometry.lines.append(plan::Vector<Point2>(line));
     // Source identities that already lie on a required path are protected by its
     // segment graph. Unattached mandatory points additionally constrain placement.
     std::vector<bool> inPath(r.points.size(), false);
@@ -151,7 +186,9 @@ inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
     for (std::size_t i = 0; i < r.points.size(); ++i)
         if (!inPath[i])
             geometry.pins.append(r.points[i]);
-    plan::Vector<plan::QuadRegion> regions(r.quadRegions);
+    plan::Vector<plan::QuadRegion> regions;
+    if (!legacyRouting)
+        regions = plan::Vector<plan::QuadRegion>(r.quadRegions);
     plan::QuadPlanningOptions options;
     options.defaultSize =
         r.options.maximumSize > 0 ? r.options.maximumSize : std::max(1., r.options.minimumTarget);
@@ -160,7 +197,7 @@ inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
     options.maximumWorkspaceBytes = r.options.limits.maxWorkspaceBytes;
     options.workBudget = r.options.limits.maxWork;
     options.limits = patchLimits(r, p, maximumSize, tolerance);
-    if (r.options.automaticBlocks) {
+    if (r.options.automaticBlocks && !legacyRouting) {
         Box2 bounds;
         bool first = true;
         plan::Vector<plan::Vector<Point2>> blockers;
@@ -183,6 +220,8 @@ inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
                 line.append(line.first());
             blockers.append(line);
         }
+        for (const auto &line : protectedLines)
+            blockers.append(plan::Vector<Point2>(line));
         const double pitch =
             std::max(4 * std::max(r.options.minimumTarget, options.defaultSize / 4),
                      std::max(bounds.width(), bounds.height()) / 256);
@@ -236,7 +275,10 @@ inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
              : result.resourceLimited ? RunStatus::ResourceLimit
                                       : RunStatus::Infeasible);
     out.sharedSides = result.sharedSides;
-    out.decisions.assign(result.decisions.begin(), result.decisions.end());
+    if (legacy)
+        out.decisions = legacy->decisions;
+    else
+        out.decisions.assign(result.decisions.begin(), result.decisions.end());
     for (const auto &fixed : r.fixedPatches) {
         auto error = plan::validate(fixed);
         if (!error.empty())
@@ -251,6 +293,13 @@ inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
         out.patches.push_back(std::move(result.patches[i]));
         out.regions.push_back(result.patchRegions[i]);
     }
+    std::vector<int> legacyPatch(r.quadRegions.size(), -1); // Patch of each Legacy region.
+    if (legacy)
+        for (std::size_t i = 0; i < legacy->patches.size(); ++i) {
+            legacyPatch[legacy->regions[i]] = int(out.patches.size());
+            out.patches.push_back(legacy->patches[i]);
+            out.regions.push_back(legacy->regions[i]);
+        }
     auto addRing = [&](const plan::Polygon &ring, PathKind kind, std::int64_t id) {
         Path path;
         path.kind = kind;
@@ -267,6 +316,19 @@ inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
     for (std::size_t i = 0; i < regions.size(); ++i)
         if (!regions[i].isBackground && !regions[i].automaticCandidate)
             addRing(regions[i].ring, PathKind::Region, -std::int64_t(i + 1));
+    // Legacy, as the desktop: a placed patch's boundary replaces its region's ring; a ring of
+    // fewer than three points is no constraint.
+    if (legacyRouting)
+        for (std::size_t i = 0; i < r.quadRegions.size(); ++i) {
+            const auto &region = r.quadRegions[i];
+            if (region.isBackground || region.automaticCandidate)
+                continue;
+            if (legacyPatch[i] >= 0)
+                addRing(plan::orderedPatchBoundary(out.patches[legacyPatch[i]]), PathKind::Region,
+                        -std::int64_t(i + 1));
+            else if (openRing(region.ring).size() >= 3)
+                addRing(region.ring, PathKind::Region, -std::int64_t(i + 1));
+        }
     for (const auto &patch : out.patches) {
         out.cells += patch.quads.size();
         std::vector<int> sources(patch.xy.size(), -1);

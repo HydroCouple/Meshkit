@@ -137,6 +137,43 @@ test("quad regions, fixed corridor patches, open blocks and planning decisions c
   assert.equal(mesh.runJob({...square, quadRegions: [{ring: [20,20, 60,20, 60,60, 20,60], mode: "nonsense"}]}).ok, false);
 });
 
+test("patch routing crosses the bridge: legacy maps four-sided regions alone and reports its open blocks", async () => {
+  const mesh = await create();
+  const field = {points: [0,0, 200,0, 200,100, 0,100], paths: [{kind:0,vertices:[0,1,2,3]}], maximumSize: 10};
+  const options = {cells: "automaticMixed", minimumTarget: 2, strictSizing: false};
+  // A parallelogram turning 63.4 degrees at two corners: not four-sided for Legacy (90 +- 25), mapped by the planner.
+  const skewed = {...field, quadRegions: [{ring: [60,30, 120,30, 140,70, 80,70], spacing: 10}]};
+  const legacy = mesh.runJob({...skewed, options: {...options, patchRouting: "legacy"}});
+  assert.ok(legacy.ok, legacy.message);
+  assert.equal(legacy.quads.length, 0);
+  assert.equal(legacy.report.planning[0].reason, "not four-sided, so triangles inside (split it into four-sided pieces for quads)");
+  const unified = mesh.runJob({...skewed, options: {...options, patchRouting: "unified"}});
+  assert.ok(unified.ok && unified.quads.length > 0, unified.message);
+  // A square crossed by a terrain line: Legacy keeps its 16 quads (the line cut back), Unified falls back to triangles.
+  const line = Array.from({length: 161}, (_, k) => [20 + k, 50]).flat();
+  const crossed = {...field, quadRegions: [{ring: [80,30, 120,30, 120,70, 80,70], spacing: 10}], terrainLines: [line]};
+  const kept = mesh.runJob({...crossed, options: {...options, patchRouting: "legacy"}});
+  assert.ok(kept.ok, kept.message);
+  assert.deepEqual([kept.quads.length / 4, kept.report.terrainLinesKept], [16, 2]);
+  assert.equal(kept.report.planning[0].disposition, "accepted");
+  const fallback = mesh.runJob({...crossed, options});
+  assert.ok(fallback.ok, fallback.message);
+  assert.deepEqual([fallback.quads.length, fallback.report.terrainLinesKept, fallback.report.planning[0].disposition], [0, 3, "triangles"]);
+  // Legacy open blocks: a first mesh without them, blocks on it, a second mesh with them.
+  const open = {points: [0,0, 400,0, 400,400, 0,400], paths: [{kind:0,vertices:[0,1,2,3]}], maximumSize: 10};
+  const blocks = mesh.runJob({...open, options: {cells: "automaticMixed", automaticBlocks: true, patchRouting: "legacy", strictSizing: false}});
+  assert.ok(blocks.ok, blocks.message);
+  assert.ok(blocks.report.openBlocksPlaced > 0);
+  assert.equal(blocks.report.openBlocksEmbedded, blocks.report.openBlocksPlaced);
+  assert.equal(blocks.report.openBlockQuads, blocks.quads.length / 4);
+  const planned = mesh.runJob({...open, options: {cells: "automaticMixed", automaticBlocks: true, strictSizing: false}});
+  assert.ok(planned.ok && planned.quads.length > 0 && planned.report.openBlocksPlaced === 0, planned.message);
+  // Refusals: an unknown routing, a required region under Legacy.
+  assert.equal(mesh.runJob({...skewed, options: {...options, patchRouting: "joint"}}).ok, false);
+  const required = mesh.runJob({...field, quadRegions: [{ring: [80,30, 120,30, 120,70, 80,70], requireMapped: true}], options: {...options, patchRouting: "legacy"}});
+  assert.deepEqual([required.ok, required.code], [false, "patch_routing"]);
+});
+
 test("an out-of-range option and a stale request shape are refused, not crashed", async () => {
   const mesh = await create();
   const bad = mesh.runJob({...base, options: {minimumAngleDegrees: 40}});
