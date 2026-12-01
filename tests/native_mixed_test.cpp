@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <set>
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
@@ -414,6 +415,130 @@ void patchRouting()
     required.options.patchRouting = PatchRouting(7);
     CHECK(runJob(required).report.code == "option");
 }
+// Unified regions with skewed or bent sides, whose stations are interpolated off the ring's
+// segments: as the desktop, a planned region is outlined by its patch's boundary (its ring
+// dropped), so the job meshes them (it used to fail, the ring crossing the patch's edges). The
+// browser's case: (20, 20), (60, 25), (65, 70), (15, 60) at spacing 5 in a 100 by 100 square, size
+// 8, floor 2, attribute 7: its quads carry 7, the cells outside keep 0, and its delivered outline
+// is the patch boundary (every vertex a quad corner). As triangles only, the ring is still delivered,
+// on the ring. Two such regions sharing the side (60, 25)-(65, 70) share its stations: each edge of
+// it is a side of one quad of each.
+std::vector<Point3> regionOutline(const JobResult &r, std::int64_t id)
+{
+    for (const auto &p : r.mesh.paths)
+        if (p.kind == PathKind::Region && p.id == id) {
+            CHECK(p.closed);
+            std::vector<Point3> out;
+            for (auto v : p.vertices)
+                out.push_back(r.mesh.vertices[v]);
+            return out;
+        }
+    throw std::runtime_error("no outline " + std::to_string(id));
+}
+void unifiedOutlines()
+{
+    JobRequest r;
+    r.points = {{0, 0}, {100, 0}, {100, 100}, {0, 100}};
+    r.paths = {{{0, 1, 2, 3}, PathKind::Outer}};
+    r.options.cells = CellPlan::AutomaticMixed;
+    r.options.maximumSize = 8;
+    r.options.minimumTarget = 2;
+    r.options.strictSizing = false;
+    plan::QuadRegion a;
+    a.ring = {{20, 20}, {60, 25}, {65, 70}, {15, 60}};
+    a.spacing = 5;
+    a.attribute = 7;
+    r.quadRegions = {a};
+    auto result = completed(r);
+    const auto *d = decision(result, "region:0");
+    CHECK(d && d->disposition == plan::PatchDisposition::Accepted &&
+          result.report.counts.quads == d->cells && d->cells > 0);
+    std::set<std::pair<double, double>> corners;
+    for (const auto &c : result.mesh.cells) {
+        CHECK(c.region == (c.count == 4 ? 7 : 0));
+        if (c.count == 4)
+            for (int k = 0; k < 4; ++k)
+                corners.insert({result.mesh.vertices[c.vertices[k]].x,
+                                result.mesh.vertices[c.vertices[k]].y});
+    }
+    const auto outline = regionOutline(result, -1);
+    CHECK(outline.size() >= 4);
+    for (const auto &v : outline)
+        CHECK(corners.count({v.x, v.y}));
+    // Triangles only: the ring is the outline, every vertex on one of its four sides.
+    auto local = r;
+    local.quadRegions[0].mode = plan::QuadRegionMode::TrianglesOnly;
+    result = completed(local);
+    CHECK(result.report.counts.quads == 0);
+    const auto &ring = local.quadRegions[0].ring;
+    for (const auto &v : regionOutline(result, -1)) {
+        bool on = false;
+        for (int k = 0; k < 4; ++k) {
+            const Point2 p = ring[k], q = ring[(k + 1) % 4];
+            on |= std::abs((q.x() - p.x()) * (v.y - p.y()) - (q.y() - p.y()) * (v.x - p.x())) <
+                      1e-9 * std::hypot(q.x() - p.x(), q.y() - p.y()) &&
+                  v.x >= std::min(p.x(), q.x()) - 1e-9 && v.x <= std::max(p.x(), q.x()) + 1e-9;
+        }
+        CHECK(on);
+    }
+    // A bent side (a vertex turning 17 degrees, off the stations), planned after a repair round.
+    JobRequest bent;
+    bent.points = {{0, 0}, {200, 0}, {200, 100}, {0, 100}};
+    bent.paths = {{{0, 1, 2, 3}, PathKind::Outer}};
+    bent.options.cells = CellPlan::AutomaticMixed;
+    bent.options.minimumTarget = 1;
+    bent.options.strictSizing = false;
+    plan::QuadRegion side;
+    side.ring = {{130, 60}, {145, 57}, {170, 60}, {170, 90}, {130, 90}};
+    side.spacing = 5;
+    bent.quadRegions = {side};
+    result = completed(bent);
+    CHECK(result.report.counts.quads == decision(result, "region:0")->cells &&
+          decision(result, "region:0")->disposition == plan::PatchDisposition::Repaired);
+    for (const auto &v : regionOutline(result, -1))
+        CHECK(v.x >= 130 && v.x <= 170 && v.y >= 57 && v.y <= 90);
+    // Two skewed regions sharing a side, attributes 7 and 8.
+    auto pair = r;
+    plan::QuadRegion b;
+    b.ring = {{60, 25}, {90, 30}, {95, 75}, {65, 70}};
+    b.spacing = 5;
+    b.attribute = 8;
+    pair.quadRegions = {a, b};
+    result = completed(pair);
+    CHECK(result.report.sharedSides >= 1 && result.report.plannedPatches == 2);
+    CHECK(result.report.counts.quads == decision(result, "region:0")->cells +
+                                           decision(result, "region:1")->cells);
+    std::map<std::pair<Index, Index>, std::vector<std::int32_t>> sides;
+    std::map<std::int32_t, std::set<std::pair<double, double>>> regionCorners;
+    for (const auto &c : result.mesh.cells) {
+        CHECK(c.count == 4 ? c.region == 7 || c.region == 8 : c.region == 0);
+        if (c.count == 4)
+            for (int k = 0; k < 4; ++k) {
+                const auto u = c.vertices[k], w = c.vertices[(k + 1) % 4];
+                sides[{std::min(u, w), std::max(u, w)}].push_back(c.region);
+                regionCorners[c.region].insert(
+                    {result.mesh.vertices[u].x, result.mesh.vertices[u].y});
+            }
+    }
+    // Each region's outline is its own patch's boundary.
+    for (const auto &[id, attribute] : {std::pair<std::int64_t, std::int32_t>{-1, 7}, {-2, 8}})
+        for (const auto &v : regionOutline(result, id))
+            CHECK(regionCorners[attribute].count({v.x, v.y}));
+    int shared = 0;
+    for (const auto &[edge, owners] : sides) {
+        const auto p = result.mesh.vertices[edge.first], q = result.mesh.vertices[edge.second];
+        auto onSide = [](const Point3 &v) {
+            return std::abs(45 * (v.x - 60) - 5 * (v.y - 25)) < 1e-9 * 45 && v.y >= 25 - 1e-9 &&
+                   v.y <= 70 + 1e-9;
+        };
+        if (onSide(p) && onSide(q)) {
+            CHECK(owners.size() == 2 && owners[0] != owners[1]);
+            ++shared;
+        }
+    }
+    CHECK(shared > 0);
+}
+
 // Strips and region patches (the conduit test's strip: width 6 along y = 50, ring y 47 to 53).
 // Legacy places the region first, as the desktop, against the whole strip line; the strip then
 // keeps a floor size (2) from it. A region from y = 55 (40 by 30 at 5: 8 by 6 quads) leaves the
@@ -548,6 +673,7 @@ int main()
         latticeSeeding();
         conduitStrips();
         patchRouting();
+        unifiedOutlines();
         stripsAndRegions();
         pilotPass();
         auto r = request();

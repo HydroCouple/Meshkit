@@ -81,7 +81,8 @@ struct PreparedPatches {
     /// Request points, then explicit region-ring vertices, then patch boundary stations.
     std::vector<Point2> points;
     /// One closed PathKind::Region path per explicit (non-background, non-automatic) region,
-    /// id -(i + 1) for planning region i, indexing #points.
+    /// id -(i + 1) for planning region i, indexing #points: the boundary of the region's patch,
+    /// else its ring.
     std::vector<Path> extraPaths;
     /// Per patch, per patch vertex: index in #points of its boundary station, or -1 for a
     /// vertex on no boundary segment.
@@ -122,8 +123,8 @@ struct LegacyRegions {
  * automatic blocks off: PatchRouting::Unified's preview terrain lines.
  * @param[in] legacy PatchRouting::Legacy's region patches, or null. With PatchRouting::Legacy the
  * planner gets no quad regions and places no automatic blocks; these patches follow the fixed
- * ones, these decisions are returned, and a region with a patch is outlined by the patch's
- * boundary instead of its ring.
+ * ones and these decisions are returned. Under both routings a region with a patch is outlined
+ * by the patch's boundary instead of its ring.
  * @return Owned patches, sources and decisions.
  * @throws Stop on invalid input (`path_index`, `region_geometry`), an invalid or canceled
  * block grid (`planning_grid`), fixed quads in triangles-only mode (`quad_conflict`), planning
@@ -293,10 +294,8 @@ inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
         out.patches.push_back(std::move(result.patches[i]));
         out.regions.push_back(result.patchRegions[i]);
     }
-    std::vector<int> legacyPatch(r.quadRegions.size(), -1); // Patch of each Legacy region.
     if (legacy)
         for (std::size_t i = 0; i < legacy->patches.size(); ++i) {
-            legacyPatch[legacy->regions[i]] = int(out.patches.size());
             out.patches.push_back(legacy->patches[i]);
             out.regions.push_back(legacy->regions[i]);
         }
@@ -313,22 +312,23 @@ inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
         }
         out.extraPaths.push_back(std::move(path));
     };
-    for (std::size_t i = 0; i < regions.size(); ++i)
-        if (!regions[i].isBackground && !regions[i].automaticCandidate)
-            addRing(regions[i].ring, PathKind::Region, -std::int64_t(i + 1));
-    // Legacy, as the desktop: a placed patch's boundary replaces its region's ring; a ring of
-    // fewer than three points is no constraint.
-    if (legacyRouting)
-        for (std::size_t i = 0; i < r.quadRegions.size(); ++i) {
-            const auto &region = r.quadRegions[i];
-            if (region.isBackground || region.automaticCandidate)
-                continue;
-            if (legacyPatch[i] >= 0)
-                addRing(plan::orderedPatchBoundary(out.patches[legacyPatch[i]]), PathKind::Region,
-                        -std::int64_t(i + 1));
-            else if (openRing(region.ring).size() >= 3)
-                addRing(region.ring, PathKind::Region, -std::int64_t(i + 1));
-        }
+    // As the desktop: a region with a patch is outlined by the patch's boundary, its ring dropped
+    // (a ring vertex-to-vertex beside stations interpolated along it would cross their edges); a
+    // region left to triangles keeps its ring (Legacy: a ring of three or more points).
+    std::vector<int> patchOf(r.quadRegions.size(), -1);
+    for (std::size_t p = 0; p < out.patches.size(); ++p)
+        if (out.regions[p] >= 0 && std::size_t(out.regions[p]) < patchOf.size())
+            patchOf[out.regions[p]] = int(p);
+    for (std::size_t i = 0; i < r.quadRegions.size(); ++i) {
+        const auto &region = r.quadRegions[i];
+        if (region.isBackground || region.automaticCandidate)
+            continue;
+        if (patchOf[i] >= 0)
+            addRing(plan::orderedPatchBoundary(out.patches[patchOf[i]]), PathKind::Region,
+                    -std::int64_t(i + 1));
+        else if (!legacyRouting || openRing(region.ring).size() >= 3)
+            addRing(region.ring, PathKind::Region, -std::int64_t(i + 1));
+    }
     for (const auto &patch : out.patches) {
         out.cells += patch.quads.size();
         std::vector<int> sources(patch.xy.size(), -1);

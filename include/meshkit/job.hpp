@@ -265,7 +265,9 @@ struct JobRequest {
     /**
      * @brief Quad region policies (see plan::QuadRegion). A positive spacing also caps the size of
      * every cell whose footprint meets the region's bounding box; the attribute becomes the
-     * Cell::region of the region's quads.
+     * Cell::region of the region's quads. Each region but a background or automatic candidate
+     * constrains the mesh and is delivered as a closed PathKind::Region path: the boundary of its
+     * quad patch when it gets one (its ring is then dropped, as the desktop's), else its ring.
      */
     std::vector<plan::QuadRegion> quadRegions;
     /**
