@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <emscripten/bind.h>
+#include <meshkit/constraintaudit.hpp>
 #include <meshkit/job.hpp>
 #include <meshkit/raster.hpp>
 #include <meshkit/terrainblocks.hpp>
@@ -413,6 +414,144 @@ val rankLines(val input)
     } catch (const std::exception& e) { return failureObject(e.what()); }
 }
 
+/// A string field, empty when absent; any other type is refused.
+std::string textOf(const val& object, const char* key)
+{
+    if (!has(object, key)) return {};
+    const val v = object[key];
+    if (!v.isString()) throw std::invalid_argument(std::string(key) + " must be a string");
+    return v.as<std::string>();
+}
+
+/// A feature's limits as the native ConstraintSimplificationPolicy: omitted fields keep its defaults and
+/// simplifyConstraints checks the ranges.
+meshkit::plan::ConstraintSimplificationPolicy simplificationPolicy(const val& p)
+{
+    using Mode = meshkit::plan::ConstraintSimplificationPolicy::Mode;
+    meshkit::plan::ConstraintSimplificationPolicy o;
+    const auto mode = textOf(p, "mode");
+    if (mode == "simplify") o.mode = Mode::Simplify;
+    else if (!mode.empty() && mode != "preserve") throw std::invalid_argument("Unknown simplification mode " + mode);
+    o.maxDeviation = finiteOption(p, "maxDeviation", o.maxDeviation);
+    o.maxZDeviation = finiteOption(p, "maxZDeviation", o.maxZDeviation);
+    o.maxTurnDegrees = finiteOption(p, "maxTurnDegrees", o.maxTurnDegrees);
+    o.maxAreaChangeFraction = finiteOption(p, "maxAreaChangeFraction", o.maxAreaChangeFraction);
+    o.maxAreaChange = finiteOption(p, "maxAreaChange", o.maxAreaChange);
+    o.minimumClearance = finiteOption(p, "minimumClearance", o.minimumClearance);
+    return o;
+}
+
+/// A constraint feature's role by name ("line" when absent).
+meshkit::plan::SimplificationFeature::Role constraintRole(const std::string& s)
+{
+    using R = meshkit::plan::SimplificationFeature::Role;
+    if (s.empty() || s == "line") return R::Line;
+    if (s == "domain") return R::Domain;
+    if (s == "hole") return R::Hole;
+    if (s == "protected") return R::Protected;
+    throw std::invalid_argument("Unknown constraint role " + s);
+}
+
+val simplificationFailure(const std::string& error)
+{
+    val failure = val::object();
+    failure.set("ok", false);
+    failure.set("error", error);
+    return failure;
+}
+
+/// The desktop's constraint preparation under its Preserve and Bounded geometry policies: one simplifyConstraints
+/// pass over the whole graph with the protected points, then the independent auditConstraintSimplification of that
+/// result with the same points. ok only when both pass, the only outcome the desktop meshes with.
+val simplify(val input)
+{
+    namespace plan = meshkit::plan;
+    try {
+        if (!has(input, "features") || !input["features"].isArray()) return simplificationFailure("Simplification needs an array of features");
+        const val list = input["features"];
+        const auto count = boundedUnsigned(list["length"], 100000);
+        plan::Vector<plan::SimplificationFeature> features;
+        features.reserve(count);
+        std::size_t vertices = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            const val v = list[i];
+            plan::SimplificationFeature f;
+            f.id = textOf(v, "id");
+            const std::string what = "Constraint feature " + (f.id.empty() ? std::to_string(i) : std::string(f.id));
+            if (!has(v, "xy")) throw std::invalid_argument(what + " needs xy");
+            f.xy = pointsOf(v["xy"], 2, what.c_str());
+            if ((vertices += f.xy.size()) > 400000) throw std::invalid_argument("Constraint features exceed 400000 vertices");
+            if (has(v, "z")) {
+                const val z = v["z"];
+                if (boundedUnsigned(z["length"], 200000) != f.xy.size())
+                    throw std::invalid_argument(what + " needs one z per XY vertex");
+                for (std::size_t j = 0; j < f.xy.size(); ++j) f.z.push_back(z[j].as<double>());
+            }
+            f.closed = boolOption(v, "closed", false);
+            f.role = constraintRole(textOf(v, "role"));
+            if (has(v, "policy")) f.policy = simplificationPolicy(v["policy"]);
+            features.push_back(std::move(f));
+        }
+        plan::ConstraintSimplificationOptions options;
+        if (has(input, "protectedPoints")) options.protectedPoints = pointsOf(input["protectedPoints"], 0, "Protected points");
+        const auto result = plan::simplifyConstraints(features, options);
+        if (!result.ok) return simplificationFailure(result.error);
+        plan::ConstraintAuditOptions auditOptions;
+        auditOptions.protectedPoints = options.protectedPoints;
+        const auto audit = plan::auditConstraintSimplification(features, result, auditOptions);
+        val report = val::object(), examples = val::array();
+        report.set("ok", audit.ok);
+        report.set("error", std::string(audit.error));
+        for (const auto& e : audit.examples) {
+            val example = val::object();
+            example.set("featureId", std::string(e.featureId));
+            example.set("segment", e.segment);
+            example.set("message", std::string(e.message));
+            examples.call<void>("push", example);
+        }
+        report.set("examples", examples);
+        report.set("featuresChecked", static_cast<double>(audit.featuresChecked));
+        report.set("segmentsChecked", static_cast<double>(audit.segmentsChecked));
+        report.set("maximumXYDeviation", audit.maximumXYDeviation);
+        report.set("maximumZDeviation", audit.maximumZDeviation);
+        if (!audit.ok) {
+            val out = simplificationFailure("Constraint preparation failed its independent audit: " + audit.error);
+            out.set("audit", report);
+            return out;
+        }
+        val out = val::object(), outFeatures = val::array(), changes = val::array();
+        for (const auto& f : result.features) {
+            std::vector<double> xy;
+            xy.reserve(2 * f.xy.size());
+            for (const auto& p : f.xy) xy.insert(xy.end(), {p.x(), p.y()});
+            val feature = val::object();
+            feature.set("id", std::string(f.id));
+            feature.set("xy", copyArray(xy));
+            if (!f.z.empty()) feature.set("z", copyArray(f.z));
+            outFeatures.call<void>("push", feature);
+        }
+        for (const auto& c : result.changes) {
+            val change = val::object();
+            change.set("id", std::string(c.id));
+            change.set("removed", static_cast<double>(c.removed));
+            change.set("rolledBack", c.rolledBack);
+            change.set("budgetRetained", c.budgetRetained);
+            change.set("maxDeviation", c.maxDeviation);
+            change.set("maxZDeviation", c.maxZDeviation);
+            change.set("areaChange", c.areaChange);
+            change.set("rejectedShortcuts", static_cast<double>(c.rejectedShortcuts));
+            changes.call<void>("push", change);
+        }
+        out.set("ok", true);
+        out.set("features", outFeatures);
+        out.set("changes", changes);
+        out.set("sharedSegments", static_cast<double>(result.sharedSegments));
+        out.set("sharedChains", static_cast<double>(result.sharedChains));
+        out.set("audit", report);
+        return out;
+    } catch (const std::exception& e) { return simplificationFailure(e.what()); }
+}
+
 val generate(val input)
 {
     meshkit::JobRequest request;
@@ -636,4 +775,5 @@ EMSCRIPTEN_BINDINGS(meshkit_browser)
     emscripten::function("makeBankPairPatch", &bankPairPatch);
     emscripten::function("extractTerrainLines", &extractLines);
     emscripten::function("rankTerrainLines", &rankLines);
+    emscripten::function("simplifyConstraints", &simplify);
 }

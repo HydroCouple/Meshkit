@@ -301,3 +301,132 @@ test("quads between facing terrain lines: a street between its curbs on a raster
   assert.ok(plain.ok, plain.message);
   assert.deepEqual([plain.report.breaklineStrips, plain.quads.length, plain.report.terrainLinesKept], [0, 0, 2]);
 });
+
+test("constraint simplification: preserve keeps every vertex; bounded removes vertices within the XY limit and keeps corners", async () => {
+  const mesh = await create();
+  const xy = [0,0, 10,0.05, 20,-0.04, 30,0.02, 40,0];
+  const preserve = mesh.simplifyConstraints({features: [{id: "line:0", xy, policy: {mode: "preserve", maxDeviation: 1}}]});
+  assert.ok(preserve.ok, preserve.error);
+  assert.deepEqual([...preserve.features[0].xy], xy);
+  assert.equal(preserve.features[0].z, undefined);
+  assert.deepEqual([preserve.changes[0].removed, preserve.changes[0].rejectedShortcuts], [0, 0]);
+  const bounded = mesh.simplifyConstraints({features: [{id: "line:0", xy, policy: {mode: "simplify", maxDeviation: 0.1}}]});
+  assert.ok(bounded.ok, bounded.error);
+  assert.deepEqual([...bounded.features[0].xy], [0,0, 40,0]);
+  const change = bounded.changes[0];
+  assert.deepEqual([change.id, change.removed, change.rolledBack, change.budgetRetained, change.maxZDeviation, change.areaChange],
+    ["line:0", 3, false, false, 0, 0]);
+  assert.ok(Math.abs(change.maxDeviation - 0.05) < 1e-12, change.maxDeviation);
+  const tight = mesh.simplifyConstraints({features: [{id: "line:0", xy, policy: {mode: "simplify", maxDeviation: 0.01}}]});
+  assert.deepEqual([...tight.features[0].xy], xy);
+  assert.ok(tight.changes[0].removed === 0 && tight.changes[0].rejectedShortcuts > 0);
+  // The vertex at (10, 0) turns by atan(1/10) = 5.7 degrees: a corner under the default 5, removable under 6.
+  const bend = (maxTurnDegrees) => mesh.simplifyConstraints({features: [{id: "bend", xy: [0,0, 10,0, 20,1], policy: {mode: "simplify", maxDeviation: 1, maxTurnDegrees}}]});
+  assert.deepEqual([bend(5).changes[0].removed, bend(6).changes[0].removed], [0, 1]);
+});
+
+test("constraint simplification: a protected point keeps the vertex on it, any pocket holding it and the minimum clearance", async () => {
+  const mesh = await create();
+  const run = (xy, protectedPoints, minimumClearance) =>
+    mesh.simplifyConstraints({features: [{id: "conduit:C1", xy, policy: {mode: "simplify", maxDeviation: 0.5, minimumClearance}}], protectedPoints});
+  assert.equal(run([0,0, 10,0, 20,0]).changes[0].removed, 1);
+  const pinned = run([0,0, 10,0, 20,0], [10,0]);
+  assert.ok(pinned.ok, pinned.error);
+  assert.deepEqual([...pinned.features[0].xy], [0,0, 10,0, 20,0]);
+  // The shortcut from (0, 0) to (20, 0) would sweep over a point between it and the vertex at (10, 0.4).
+  assert.equal(run([0,0, 10,0.4, 20,0], [10,0.2]).changes[0].removed, 0);
+  assert.equal(run([0,0, 10,0.4, 20,0], [10,-0.2]).changes[0].removed, 1);
+  // A point 0.2 from that shortcut on the other side blocks it only with a larger minimum clearance.
+  assert.deepEqual([run([0,0, 10,0.4, 20,0], [10,-0.2], 0.1).changes[0].removed, run([0,0, 10,0.4, 20,0], [10,-0.2], 0.5).changes[0].removed], [1, 0]);
+});
+
+test("constraint simplification: rings, the area-change limits and the closing vertex", async () => {
+  const mesh = await create();
+  // A 10 by 10 square with a 0.2 bump on its top: removing (5, 10.2) changes the area by 1 of 101.
+  const square = [0,0, 10,0, 10,10, 5,10.2, 0,10];
+  const run = (policy, xy = square, closed = true) =>
+    mesh.simplifyConstraints({features: [{id: "domain:0", role: "domain", xy, closed, policy: {mode: "simplify", maxDeviation: 0.5, ...policy}}]});
+  const strict = run({});
+  assert.ok(strict.ok, strict.error);
+  assert.deepEqual([strict.changes[0].removed, strict.changes[0].rolledBack, strict.changes[0].areaChange], [0, true, 0]);
+  assert.deepEqual([...strict.features[0].xy], square);
+  const loose = run({maxAreaChangeFraction: 0.02});
+  assert.deepEqual([...loose.features[0].xy], [0,0, 10,0, 10,10, 0,10]);
+  assert.ok(Math.abs(loose.changes[0].areaChange - 1) < 1e-9, loose.changes[0].areaChange);
+  assert.equal(run({maxAreaChangeFraction: -1, maxAreaChange: 0.5}).changes[0].rolledBack, true);
+  assert.equal(run({maxAreaChangeFraction: -1, maxAreaChange: 2}).changes[0].removed, 1);
+  // A repeated closing vertex makes a ring without `closed`; it is kept.
+  const repeated = run({maxAreaChangeFraction: 0.02}, [...square, 0,0], false);
+  assert.deepEqual([...repeated.features[0].xy], [0,0, 10,0, 10,10, 0,10, 0,0]);
+  // Open, the same vertices are a line: no area limit applies.
+  const open = run({}, square, false);
+  assert.deepEqual([open.changes[0].removed, open.changes[0].rolledBack], [1, false]);
+});
+
+test("constraint simplification: authored heights limit removal by the Z deviation and are returned", async () => {
+  const mesh = await create();
+  const run = (maxZDeviation, z) => mesh.simplifyConstraints({features: [{id: "line:aux", xy: [0,0, 10,0, 20,0], z, policy: {mode: "simplify", maxZDeviation}}]});
+  const loose = run(0.1, [0, 1.05, 2]);
+  assert.ok(loose.ok, loose.error);
+  assert.deepEqual([[...loose.features[0].xy], [...loose.features[0].z]], [[0,0, 20,0], [0, 2]]);
+  assert.ok(Math.abs(loose.changes[0].maxZDeviation - 0.05) < 1e-12, loose.changes[0].maxZDeviation);
+  const tight = run(0.01, [0, 1.05, 2]);
+  assert.deepEqual([tight.changes[0].removed, [...tight.features[0].z]], [0, [0, 1.05, 2]]);
+  const flat = run(0);
+  assert.deepEqual([flat.changes[0].removed, flat.features[0].z], [1, undefined]);
+});
+
+test("constraint simplification: a desktop graph shares edges, keeps preserved sources and passes the audit", async () => {
+  const mesh = await create();
+  const bounded = {mode: "simplify", maxDeviation: 0.1, maxTurnDegrees: 5, maxAreaChangeFraction: 0.001};
+  const result = mesh.simplifyConstraints({
+    features: [
+      {id: "domain:0", role: "domain", closed: true, xy: [0,0, 25,0.01, 50,-0.01, 75,0.02, 100,0, 100,100, 0,100], policy: bounded},
+      {id: "hole:0", role: "hole", closed: true, xy: [60,60, 70,60.01, 80,60, 80,80, 60,80], policy: bounded},
+      {id: "conduit:C1", xy: [10,50, 20,50, 30,50, 40,50.05]},
+      {id: "line:aux", xy: [10,20, 20,20.02, 30,20, 40,20], z: [1, 2, 3, 4], policy: {...bounded, maxZDeviation: 0.01}},
+      {id: "region:0", role: "protected", closed: true, xy: [0,0, 25,0.01, 50,-0.01, 50,10, 0,10]},
+      {id: "patch:0", role: "protected", closed: true, xy: [60,20, 65,20, 70,20, 70,30, 60,30]},
+    ],
+    protectedPoints: [10,50, 40,50.05, 20,20.02],
+  });
+  assert.ok(result.ok, result.error);
+  assert.deepEqual([result.audit.ok, result.audit.error, result.audit.examples, result.audit.featuresChecked], [true, "", [], 6]);
+  assert.deepEqual(result.changes.map((c) => c.removed), [1, 1, 0, 1, 0, 0]);
+  // The region shares the domain's first two edges and preserves them; the domain still drops (75, 0.02).
+  assert.deepEqual([result.sharedSegments, result.sharedChains], [2, 1]);
+  assert.deepEqual([...result.features[0].xy], [0,0, 25,0.01, 50,-0.01, 100,0, 100,100, 0,100]);
+  // The aux point at (20, 20.02) keeps that vertex of the aux line.
+  assert.deepEqual([...result.features[3].xy], [10,20, 20,20.02, 40,20]);
+  assert.deepEqual([...result.features[3].z], [1, 2, 4]);
+  assert.ok(result.audit.maximumXYDeviation > 0 && result.audit.maximumXYDeviation <= 0.1);
+  assert.deepEqual(result.features.map((f) => f.id), ["domain:0", "hole:0", "conduit:C1", "line:aux", "region:0", "patch:0"]);
+});
+
+test("constraint simplification: invalid input is refused, not crashed", async () => {
+  const mesh = await create();
+  const line = {id: "a", xy: [0,0, 1,1]};
+  // Parallel lines of 150 000 vertices each: two fit the 400 000 vertex cap, three do not.
+  const big = (k) => ({id: "big" + k, xy: new Float64Array(300000).map((_, j) => (j % 2 ? k : j))});
+  assert.ok(mesh.simplifyConstraints({features: [big(0), big(1)]}).ok);
+  const refused = [
+    undefined, {}, {features: 5},
+    {features: [{id: "a"}]}, {features: [null]}, {features: [{id: "a", xy: [0,0]}]}, {features: [{id: "a", xy: [0,0, NaN,1]}]},
+    {features: [{...line, id: 7}]}, {features: [{...line, role: "outer"}]},
+    {features: [{...line, z: [0]}]}, {features: [{...line, z: [0, NaN]}]},
+    {features: [{id: "a", xy: [0,0, 1,0, 0,0], z: [0, 1, 2]}]},
+    {features: [{...line, policy: {mode: "bounded"}}]}, {features: [{...line, policy: {maxDeviation: -1}}]},
+    {features: [{...line, policy: {maxDeviation: Infinity}}]}, {features: [{...line, policy: {maxAreaChangeFraction: -0.5}}]},
+    {features: [{...line, policy: {maxTurnDegrees: 200}}]}, {features: [{...line, policy: {maxAreaChange: -2}}]},
+    {features: [line], protectedPoints: [0, NaN]}, {features: [line], protectedPoints: [0]},
+    {features: [big(0), big(1), big(2)]},
+  ];
+  for (const spec of refused) {
+    const result = mesh.simplifyConstraints(spec);
+    assert.equal(result.ok, false, JSON.stringify(spec)?.slice(0, 200));
+    assert.ok(typeof result.error === "string" && result.error.length > 0);
+    assert.equal(result.features, undefined);
+  }
+  assert.match(mesh.simplifyConstraints({features: [{...line, policy: {maxDeviation: -1}}]}).error, /^a: /);
+  assert.ok(mesh.simplifyConstraints({features: []}).ok);
+});

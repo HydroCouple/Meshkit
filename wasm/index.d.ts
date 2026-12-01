@@ -129,6 +129,75 @@ export type PatchResult = (QuadPatch & {ok: true}) | {ok: false; status: string;
 /** A node grid like `raster`: nodes west to east, then south to north; NaN heights unknown. */
 export interface TerrainGrid {columns: number; rows: number; x: number; y: number; dx: number; dy: number; heights: ArrayLike<number>}
 export type TerrainLinesResult = {ok: true; lines: Float64Array[]} | {ok: false; status: string; message: string};
+/**
+ * Per-feature simplification limits (the native ConstraintSimplificationPolicy). XY values use the features' common
+ * planar frame, Z values the authored elevation units; nothing is converted or clamped, and out-of-range values are
+ * refused. Omitted fields take the defaults shown.
+ */
+export interface SimplificationPolicy {
+  /** "preserve" (default) keeps every vertex; "simplify" removes vertices whose replacing shortcut passes every limit. */
+  mode?: "preserve" | "simplify";
+  /** Largest XY distance of a removed vertex from the shortcut replacing it, >= 0; 0 (default) removes only vertices exactly on it. */
+  maxDeviation?: number;
+  /** Largest |z - linear interpolation along the shortcut| of a removed vertex, >= 0; only for features with z. 0 (default) keeps exact heights. */
+  maxZDeviation?: number;
+  /** Vertices turning by more than this many degrees (0 straight on, 180 reversal) stay as corners, as do vertices next to a zero-length edge; [0, 180], default 5. */
+  maxTurnDegrees?: number;
+  /** Rings only: largest |area change| / |original area|, [0, 1] or exactly -1 (off); default 0.001. A failing ring is restored. */
+  maxAreaChangeFraction?: number;
+  /** Rings only: largest absolute area change in squared XY units, >= 0 or exactly -1 (off, default). A ring whose area changes sign or vanishes is always restored. */
+  maxAreaChange?: number;
+  /** XY distance a shortcut keeps from original segments outside its span and from protected points, unless an endpoint lies on them; 0 (default) is off. */
+  minimumClearance?: number;
+}
+/**
+ * One constraint polyline or ring. It is a ring when `closed` or when its last XY pair repeats its first (that
+ * duplicate is kept and needs the first vertex's z). `role` is the feature's meaning for the mesh audit (default
+ * "line"); simplification copies it and the audit checks it is unchanged. Ids are copied to the output and prefix
+ * error messages; uniqueness is not checked.
+ */
+export interface SimplificationFeature {
+  id: string;
+  /** Flat XY, two or more finite pairs. */
+  xy: ArrayLike<number>;
+  /** Optional authored elevations, one finite value per XY pair; never changed, compared with maxZDeviation. */
+  z?: ArrayLike<number>;
+  closed?: boolean;
+  role?: "line" | "domain" | "hole" | "protected";
+  policy?: SimplificationPolicy;
+}
+/** Outcome of one feature, in input order. */
+export interface SimplificationChange {
+  id: string;
+  /** Vertices removed (input count minus output count). */
+  removed: number;
+  /** An accepted edit was reverted: a ring area limit failed, output shortcuts of different features crossed, or a feature sharing its segments was reverted. */
+  rolledBack: boolean;
+  /** The original was kept because the work budget or workspace estimate ran out (then every feature is). */
+  budgetRetained: boolean;
+  /** Largest XY distance of a removed vertex from its shortcut; 0 when nothing was removed. */
+  maxDeviation: number;
+  /** Largest Z deviation of a removed vertex from linear interpolation along its shortcut; 0 when nothing was removed. */
+  maxZDeviation: number;
+  /** Rings: absolute area change in squared XY units; 0 for lines and reverted edits. */
+  areaChange: number;
+  /** Candidate shortcuts refused; each was split at its worst vertex and both halves retried. */
+  rejectedShortcuts: number;
+}
+/**
+ * The independent audit of the result (auditConstraintSimplification): ok only when it finished without a violation.
+ * Examples are the first 20 violations: the feature id (or "pin" / "graph"), the vertex, segment or pin index
+ * (-1 when none) and the message.
+ */
+export interface SimplificationAudit {
+  ok: boolean; error: string; examples: {featureId: string; segment: number; message: string}[];
+  featuresChecked: number; segmentsChecked: number; maximumXYDeviation: number; maximumZDeviation: number;
+}
+export type SimplificationResult =
+  | {ok: true; features: {id: string; xy: Float64Array; z?: Float64Array}[]; changes: SimplificationChange[];
+     /** Exact segments, and canonical chains, owned by more than one feature (simplified once under the strictest owner policy). */
+     sharedSegments: number; sharedChains: number; audit: SimplificationAudit}
+  | {ok: false; error: string; audit?: SimplificationAudit};
 export default function createMeshKit(options?: {locateFile?: (name: string) => string}):
   Promise<{
     runJob(request: MeshRequest): MeshResult;
@@ -149,4 +218,13 @@ export default function createMeshKit(options?: {locateFile?: (name: string) => 
      */
     rankTerrainLines(spec: {lines: ArrayLike<number>[]; grid: TerrainGrid; offset: number; maxKeep: number}):
       {ok: true; lines: Float64Array[]; kept: number; smallestStep: number} | {ok: false; status: string; message: string};
+    /**
+     * The desktop's constraint preparation under its "Preserve authored geometry" and "Bounded simplification"
+     * policies: one simplification pass over the whole graph (domains, holes, lines, region and patch outlines), then
+     * the independent audit of that result with the same protected points. Vertices are only removed, never moved.
+     * `protectedPoints` (flat XY) are points no shortcut may pass through or sweep over, e.g. coupled nodes. At most
+     * 100 000 features and 400 000 vertices. `ok` only when the input is valid and the audit passed; a failed audit
+     * gives ok false with the audit and no features.
+     */
+    simplifyConstraints(spec: {features: SimplificationFeature[]; protectedPoints?: ArrayLike<number>}): SimplificationResult;
   }>;
