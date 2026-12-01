@@ -45,6 +45,7 @@ export interface MeshRequest {
     flatElevation?: number;        // Z for unauthored vertices without a raster
     coarseningReferenceSize?: number;
     terrainTolerance?: number;     // >= 0; positive enables terrain certification (raster required)
+    latticeSpacing?: number;       // smallest hexagonal seeding lattice spacing, >= 0 (0 off)
     smoothingPasses?: number;      // 0..10
     coarsenPasses?: number;        // 0..10
     sizingRepairPasses?: number;   // 0..3, default 2
@@ -63,7 +64,7 @@ export interface MeshRequest {
 }
 export interface MeshReport {
   algorithmVersion: string; constraintAuditPassed: boolean; constraintSegments: number;
-  plannedPatches: number; planningRetries: number; inserted: number; removed: number;
+  plannedPatches: number; planningRetries: number; inserted: number; removed: number; latticeSeeds: number;
   belowMinimum: number; edgeConflicts: number; sizeConflicts: number; transitionConflicts: number;
   terrainConflicts: number; terrainUnknown: number; largestAdjacentRatio: number; largestTerrainRatio: number;
   sharedSides: number;
@@ -73,7 +74,7 @@ export interface MeshReport {
   exampleCount: number;
   resolvedOptions: {maximumSize: number; minimumTarget: number; minimumEdge: number; minimumAngleDegrees: number;
     adjacentRatio: number; smoothingPasses: number; coarsenPasses: number; sizingRepairPasses: number;
-    strictSizing: boolean; terrainTolerance: number};
+    strictSizing: boolean; terrainTolerance: number; latticeSpacing: number};
 }
 export type MeshResult =
   | {ok: false; status: string; message: string; code?: string; report?: MeshReport}

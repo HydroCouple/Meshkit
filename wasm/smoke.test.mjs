@@ -149,3 +149,14 @@ test("an out-of-range option and a stale request shape are refused, not crashed"
   const tooSmall = mesh.runJob({...base, limits: {maxCells: 4}});
   assert.equal(tooSmall.ok, false);
 });
+
+test("lattice seeding crosses the bridge, and a negative spacing is refused", async () => {
+  const mesh = await create();
+  const square = {points: [0,0, 100,0, 100,100, 0,100], paths: [{kind:0,vertices:[0,1,2,3]}], maximumSize: 12.2, options: {minimumTarget: 2}};
+  const off = mesh.runJob(square), on = mesh.runJob({...square, options: {...square.options, latticeSpacing: 2.44}});
+  assert.ok(off.ok && on.ok, on.message);
+  assert.equal(off.report.latticeSeeds, 0);
+  assert.ok(on.report.latticeSeeds > 0);
+  assert.equal(on.report.resolvedOptions.latticeSpacing, 2.44);
+  assert.equal(mesh.runJob({...square, options: {latticeSpacing: -1}}).ok, false);
+});

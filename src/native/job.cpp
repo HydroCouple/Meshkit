@@ -185,6 +185,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         requireFinite(o.adjacentRatio, "adjacent ratio");
         requireFinite(o.terrainTolerance, "terrain tolerance");
         requireFinite(o.coarseningReferenceSize, "ordering reference size", false);
+        requireFinite(o.latticeSpacing, "lattice spacing");
         if (!std::isfinite(o.flatElevation) || o.minimumAngleDegrees > 34 ||
             (o.adjacentRatio > 0 && o.adjacentRatio < 1) || o.coarsenPasses < 0 ||
             o.coarsenPasses > 10 || o.smoothingPasses < 0 || o.smoothingPasses > 10 ||
@@ -576,6 +577,103 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                         std::uint64_t(state.triangles) * 176 + sourceEdges * 128);
             publish(EventKind::Progress, "refinement", 40);
         };
+        if (o.latticeSpacing > 0 && cdt.liveTriangleCount()) {
+            // Lattice seeding, as the desktop generator: refinement then only fills band
+            // transitions and the neighborhood of constraints, so open ground stays
+            // near-equilateral. Constraint pieces no longer than a grid cell and the vertices
+            // are binned by midpoint; a piece within r of q has its midpoint within r + cell / 2.
+            double x0 = std::numeric_limits<double>::infinity(), y0 = x0, x1 = -x0, y1 = -x0;
+            for (const auto &path : paths)
+                if (path.kind == PathKind::Outer)
+                    for (auto v : path.vertices) {
+                        x0 = std::min(x0, workingPoints[v].x());
+                        x1 = std::max(x1, workingPoints[v].x());
+                        y0 = std::min(y0, workingPoints[v].y());
+                        y1 = std::max(y1, workingPoints[v].y());
+                    }
+            const double cell = std::max(4 * o.latticeSpacing, std::max(x1 - x0, y1 - y0) / 1024);
+            const int nx = int((x1 - x0) / cell) + 1, ny = int((y1 - y0) / cell) + 1;
+            auto column = [&](double x) { return std::clamp(int((x - x0) / cell), 0, nx - 1); };
+            auto row = [&](double y) { return std::clamp(int((y - y0) / cell), 0, ny - 1); };
+            struct Piece {
+                int bin;
+                Point2 a, b;
+            };
+            std::vector<Piece> pieces;
+            auto add = [&](Point2 a, Point2 b) {
+                const int n = 1 + int(std::hypot(b.x() - a.x(), b.y() - a.y()) / cell);
+                for (int k = 0; k < n; ++k) {
+                    work.tick();
+                    const Point2 p = a + (b - a) * (double(k) / n),
+                                 q = a + (b - a) * (double(k + 1) / n), m = (p + q) / 2.;
+                    pieces.push_back({row(m.y()) * nx + column(m.x()), p, q});
+                }
+            };
+            const auto &cells = cdt.triangles();
+            std::vector<std::uint8_t> seen(cdt.vertices().size(), 0);
+            for (const auto &t : cells) {
+                if (!t.alive)
+                    continue;
+                for (int k = 0; k < 3; ++k) {
+                    const int a = t.v[(k + 1) % 3], b = t.v[(k + 2) % 3], n = t.adj[k];
+                    if (t.constrained[k] && (a < b || n < 0 || !cells[n].alive))
+                        add(cdt.vertices()[a], cdt.vertices()[b]);
+                    if (!seen[t.v[k]]) {
+                        seen[t.v[k]] = 1;
+                        add(cdt.vertices()[t.v[k]], cdt.vertices()[t.v[k]]);
+                    }
+                }
+            }
+            std::sort(pieces.begin(), pieces.end(),
+                      [](const Piece &a, const Piece &b) { return a.bin < b.bin; });
+            std::vector<std::size_t> offset(std::size_t(nx) * ny + 1, 0);
+            for (const auto &piece : pieces)
+                ++offset[piece.bin + 1];
+            std::partial_sum(offset.begin(), offset.end(), offset.begin());
+            work.memory(pieces.size() * sizeof(Piece) + offset.size() * sizeof(std::size_t) +
+                        cdt.vertices().size() * 128ull + cells.size() * 176ull);
+            auto clear = [&](Point2 q, double r) {
+                const double reach = r + cell / 2;
+                for (int j = row(q.y() - reach); j <= row(q.y() + reach); ++j)
+                    for (int i = column(q.x() - reach); i <= column(q.x() + reach); ++i)
+                        for (auto at = offset[j * nx + i]; at < offset[j * nx + i + 1]; ++at) {
+                            work.tick();
+                            const Point2 a = pieces[at].a, d = pieces[at].b - a;
+                            const double l = d.x() * d.x() + d.y() * d.y(),
+                                         u = l > 0 ? std::clamp(((q.x() - a.x()) * d.x() +
+                                                                 (q.y() - a.y()) * d.y()) / l,
+                                                                0., 1.)
+                                                   : 0.;
+                            if (std::hypot(a.x() + u * d.x() - q.x(), a.y() + u * d.y() - q.y()) <
+                                r)
+                                return false;
+                        }
+                return true;
+            };
+            const double extent = 2 * std::max(x1 - x0, y1 - y0);
+            for (double s = o.latticeSpacing; s < extent; s *= 2) {
+                const double dy = s * std::sqrt(3.) / 2;
+                int line = 0;
+                for (double y = y0 + dy / 2; y < y1; y += dy, ++line) {
+                    work.check();
+                    for (double x = x0 + (line & 1 ? s / 2 : 0) + s / 4; x < x1; x += s) {
+                        work.tick();
+                        const double bound = maximumSize({{x, y}, {x, y}});
+                        if (!(bound > 0))
+                            continue;
+                        const double h = std::max(bound, o.latticeSpacing);
+                        if (h < s || h >= 2 * s || !domain.contains({x, y}) || !clear({x, y}, s / 2))
+                            continue;
+                        const int before = cdt.vertices().size();
+                        if (cdt.insertPoint({x, y}) >= before)
+                            ++report.latticeSeeds;
+                        if (std::uint64_t(cdt.vertices().size()) > limits.maxVertices)
+                            fail("vertex_limit", "Working vertex limit exceeded.",
+                                 RunStatus::ResourceLimit);
+                    }
+                }
+            }
+        }
         publish(EventKind::Stage, "refinement", 40);
         const auto stats = cdt.liveTriangleCount() ? cdt.refineQuality(quality)
                                                    : ConstrainedDelaunay::QualityReport{};

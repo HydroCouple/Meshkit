@@ -136,6 +136,14 @@ struct JobOptions {
      */
     bool automaticBlocks = false;
     int maximumAutomaticBlocks = 4096; ///< Cap on automatic block tiles; default 4096.
+    /**
+     * @brief Smallest lattice spacing (XY units), finite and >= 0; 0 (default) disables lattice
+     * seeding. When positive, before refinement one hexagonal lattice per size band [s, 2s),
+     * s = latticeSpacing * 2^k, seeds the triangulation: a point is kept where the size bound,
+     * raised to at least latticeSpacing, falls in its band, inside the domain and at least s / 2
+     * from every constraint and vertex. Points where no size bound applies are not seeded.
+     */
+    double latticeSpacing = 0;
     Limits limits; ///< Resource caps of the job.
 };
 /**
@@ -295,6 +303,7 @@ struct JobReport : OperationReport {
      * @brief Peak size of the coarsening priority queue.
      */
     std::uint64_t inserted = 0, removed = 0, removalAttempts = 0, queuePeak = 0;
+    std::uint64_t latticeSeeds = 0; ///< Vertices inserted by lattice seeding.
     /**
      * @var belowMinimum
      * @brief Cells whose nominal size is below JobOptions::minimumTarget (advisory).

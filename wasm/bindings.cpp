@@ -74,6 +74,7 @@ void applyOptions(meshkit::JobOptions& o, const val& options)
     o.flatElevation = finiteOption(options, "flatElevation", o.flatElevation);
     o.coarseningReferenceSize = finiteOption(options, "coarseningReferenceSize", o.coarseningReferenceSize);
     o.terrainTolerance = finiteOption(options, "terrainTolerance", o.terrainTolerance);
+    o.latticeSpacing = finiteOption(options, "latticeSpacing", o.latticeSpacing);
     o.smoothingPasses = intOption(options, "smoothingPasses", o.smoothingPasses, 0, 10);
     o.coarsenPasses = intOption(options, "coarsenPasses", o.coarsenPasses, 0, 10);
     o.sizingRepairPasses = intOption(options, "sizingRepairPasses", o.sizingRepairPasses, 0, 3);
@@ -239,6 +240,7 @@ val reportObject(const meshkit::JobReport& r)
     out.set("planningRetries", static_cast<double>(r.planningRetries));
     out.set("inserted", static_cast<double>(r.inserted));
     out.set("removed", static_cast<double>(r.removed));
+    out.set("latticeSeeds", static_cast<double>(r.latticeSeeds));
     out.set("belowMinimum", static_cast<double>(r.belowMinimum));
     out.set("edgeConflicts", static_cast<double>(r.edgeConflicts));
     out.set("sizeConflicts", static_cast<double>(r.sizeConflicts));
@@ -275,6 +277,7 @@ val reportObject(const meshkit::JobReport& r)
     resolved.set("sizingRepairPasses", o.sizingRepairPasses);
     resolved.set("strictSizing", o.strictSizing);
     resolved.set("terrainTolerance", o.terrainTolerance);
+    resolved.set("latticeSpacing", o.latticeSpacing);
     out.set("resolvedOptions", resolved);
     return out;
 }
