@@ -160,3 +160,25 @@ test("lattice seeding crosses the bridge, and a negative spacing is refused", as
   assert.equal(on.report.resolvedOptions.latticeSpacing, 2.44);
   assert.equal(mesh.runJob({...square, options: {latticeSpacing: -1}}).ok, false);
 });
+
+test("Legacy terrain block sizes refine along a DEM step, without feature seeds, and a bad grid is refused", async () => {
+  const mesh = await create();
+  // A 101 by 101 node grid every metre with a 1 m step at x = 50; a 100 m square with a line that must not seed.
+  const heights = new Float64Array(101 * 101).map((_, k) => (k % 101 >= 50 ? 1 : 0));
+  const blocks = {columns: 101, rows: 101, x: 0, y: 0, dx: 1, dy: 1, heights, tolerance: 0.1, outputLevel: 2, maximumLevel: 5};
+  const square = {points: [0,0, 100,0, 100,100, 0,100, 10,10, 10,90], paths: [{kind:0,vertices:[0,1,2,3]}, {kind:2,vertices:[4,5]}], maximumSize: 20, options: {strictSizing: false}};
+  const sizeField = {nearSize: 2, gradation: 0.5, maxSize: 20, features: false};
+  const plain = mesh.runJob({...square, sizeField}), terrain = mesh.runJob({...square, sizeField: {...sizeField, terrainBlocks: blocks}});
+  assert.ok(plain.ok && terrain.ok, plain.message + terrain.message);
+  const count = (r, near) => {
+    let n = 0;
+    for (let i = 0; i < r.xyz.length; i += 3) if (near(r.xyz[i], r.xyz[i+1])) n++;
+    return n;
+  };
+  const atStep = (x, y) => Math.abs(x - 50) < 3 && y > 20 && y < 80, atLine = (x, y) => Math.abs(x - 10) < 3 && y > 20 && y < 80;
+  assert.ok(count(terrain, atStep) > 4 * count(plain, atStep) + 10, count(terrain, atStep) + " vs " + count(plain, atStep));
+  assert.ok(count(terrain, atLine) < count(terrain, atStep) / 4, "the line does not seed the field: " + count(terrain, atLine));
+  assert.ok(terrain.triangles.length > plain.triangles.length);
+  assert.equal(mesh.runJob({...square, sizeField: {...sizeField, terrainBlocks: {...blocks, tolerance: 0}}}).ok, false);
+  assert.equal(mesh.runJob({...square, sizeField: {...sizeField, terrainBlocks: {...blocks, heights: heights.subarray(1)}}}).ok, false);
+});

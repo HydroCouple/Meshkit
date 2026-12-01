@@ -197,6 +197,12 @@ struct JobRequest {
      * combined with Providers::maximumSize (smallest positive value). footprintBounds is forced on.
      */
     std::optional<plan::SizeFieldOptions> sizeField;
+    /**
+     * @brief Whether the source paths and marked points seed #sizeField; default true. False
+     * grades it from its regions, terrain term and caps only (the desktop without refinement near
+     * features).
+     */
+    bool sizeFieldFeatures = true;
     Metadata metadata; ///< Units, CRS text and description; copied to the delivered mesh.
     JobOptions options; ///< Meshing policy and limits.
 };

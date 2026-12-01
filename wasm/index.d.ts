@@ -24,7 +24,15 @@ export interface MeshRequest {
    * the refinement; `regions` cap the size inside a ring (flat XY, three or more pairs). The smaller of the field
    * and `maximumSize` applies. Terrain terms are not available through the bridge.
    */
-  sizeField?: {nearSize: number; gradation?: number; areaFloor?: number; maxSize?: number; maxGridCells?: number; regions?: {ring: ArrayLike<number>; h: number}[]};
+  /**
+   * Graded size field. `features: false` leaves the request's lines and marked points out of its seeds; `terrainBlocks`
+   * adds the desktop's Legacy terrain block sizes (a node grid like `raster`, the tolerance in its Z units, output
+   * cells of 2^outputLevel nodes, blocks up to 2^maximumLevel nodes, sizes times `scale`) as its terrain term.
+   */
+  sizeField?: {nearSize: number; gradation?: number; areaFloor?: number; maxSize?: number; maxGridCells?: number; regions?: {ring: ArrayLike<number>; h: number}[];
+    features?: boolean;
+    terrainBlocks?: {columns: number; rows: number; x: number; y: number; dx: number; dy: number; heights: ArrayLike<number>;
+      tolerance: number; outputLevel?: number; maximumLevel?: number; scale?: number}};
   /**
    * Quad region policies (the desktop's quad region layer and subcatchment regions): a closed ring (flat XY, three or
    * more pairs) with holes, a scheme, a spacing cap (0: from the size field) and an attribute that becomes the cells'

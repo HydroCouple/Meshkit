@@ -2,6 +2,8 @@
 #include <emscripten/bind.h>
 #include <meshkit/job.hpp>
 #include <meshkit/raster.hpp>
+#include <meshkit/terrainblocks.hpp>
+#include <memory>
 #include <meshkit/patch.hpp>
 #include <meshkit/regions.hpp>
 #include <cmath>
@@ -282,6 +284,22 @@ val reportObject(const meshkit::JobReport& r)
     return out;
 }
 
+/// A node grid {columns, rows, x, y (node 0, 0: minimum X and Y), dx, dy, heights (NaN unknown)}.
+meshkit::RasterData rasterOf(const val& raster)
+{
+    meshkit::RasterData grid;
+    grid.columns = boundedUnsigned(raster["columns"], 16384);
+    grid.rows = boundedUnsigned(raster["rows"], 16384);
+    const auto cells = grid.rows * grid.columns;
+    if (cells > 16000000 || boundedUnsigned(raster["heights"]["length"], 16000000) != cells)
+        throw std::invalid_argument("Raster dimensions and height count must agree");
+    grid.origin = {raster["x"].as<double>(), raster["y"].as<double>()};
+    grid.xSpacing = raster["dx"].as<double>();
+    grid.ySpacing = raster["dy"].as<double>();
+    grid.heights = emscripten::convertJSArrayToNumberVector<double>(raster["heights"]);
+    return grid;
+}
+
 val generate(val input)
 {
     meshkit::JobRequest request;
@@ -365,9 +383,23 @@ val generate(val input)
     }
     if (has(input, "sizeField")) {
         // Graded size field built from the request's lines, region rings and marked points (the job
-        // forces footprint bounds); terrain terms are not marshalled.
+        // forces footprint bounds; `features: false` leaves the lines and points out), with the
+        // desktop's Legacy terrain block sizes as its terrain term when `terrainBlocks` is given.
         const val f = input["sizeField"];
         meshkit::plan::SizeFieldOptions s;
+        request.sizeFieldFeatures = boolOption(f, "features", true);
+        if (has(f, "terrainBlocks")) {
+            const val t = f["terrainBlocks"];
+            meshkit::TerrainBlockOptions o;
+            o.tolerance = finiteOption(t, "tolerance", 0);
+            o.outputLevel = intOption(t, "outputLevel", o.outputLevel, 1, 6);
+            o.maximumLevel = intOption(t, "maximumLevel", o.maximumLevel, 1, 24);
+            const double scale = finiteOption(t, "scale", 1);
+            auto blocks = std::make_shared<meshkit::TerrainBlockSizes>();
+            if (!(scale > 0) || !blocks->build(rasterOf(t), o))
+                throw std::invalid_argument("Terrain block sizes need a positive tolerance and scale and a valid grid");
+            s.terrainSizeAt = [blocks, scale](double x, double y) { return blocks->sizeAt(x, y) * scale; };
+        }
         s.nearSize = finiteOption(f, "nearSize", 0);
         s.gradation = finiteOption(f, "gradation", s.gradation);
         s.areaFloor = finiteOption(f, "areaFloor", 0);
@@ -399,20 +431,8 @@ val generate(val input)
         std::uint64_t(has(limits, "maxWorkspaceMB") ? boundedUnsigned(limits["maxWorkspaceMB"], 2048) : 256u) << 20;
 
     meshkit::Providers providers;
-    if (has(input, "raster")) {
-        const val raster = input["raster"];
-        meshkit::RasterData grid;
-        grid.columns = boundedUnsigned(raster["columns"], 16384);
-        grid.rows = boundedUnsigned(raster["rows"], 16384);
-        const auto cells = grid.rows * grid.columns;
-        if (cells > 16000000 || boundedUnsigned(raster["heights"]["length"], 16000000) != cells)
-            throw std::invalid_argument("Raster dimensions and height count must agree");
-        grid.origin = {raster["x"].as<double>(), raster["y"].as<double>()};
-        grid.xSpacing = raster["dx"].as<double>();
-        grid.ySpacing = raster["dy"].as<double>();
-        grid.heights = emscripten::convertJSArrayToNumberVector<double>(raster["heights"]);
-        providers = meshkit::RasterSurface(std::move(grid)).providers();
-    }
+    if (has(input, "raster"))
+        providers = meshkit::RasterSurface(rasterOf(input["raster"])).providers();
     const auto job = meshkit::runJob(request, providers);
     val out = val::object();
     out.set("ok", job.report.complete());

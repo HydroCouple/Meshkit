@@ -289,12 +289,14 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                     const auto b = plan::Polygon(line).boundingRect();
                     extent = firstBounds ? b : extent.united(b);
                     firstBounds = false;
-                } else if (path.kind == PathKind::Hole)
+                } else if (!request.sizeFieldFeatures)
+                    continue;
+                else if (path.kind == PathKind::Hole)
                     holes.append(line);
                 else
                     lines.append({line});
             }
-            for (std::size_t i = 0; i < request.points.size(); ++i)
+            for (std::size_t i = 0; request.sizeFieldFeatures && i < request.points.size(); ++i)
                 if (!request.pointMarkers.empty() && request.pointMarkers[i])
                     pins.append({request.points[i], request.pointMarkers[i]});
             sizeField = std::make_shared<plan::SizeField>();
