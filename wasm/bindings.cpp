@@ -78,6 +78,17 @@ void applyOptions(meshkit::JobOptions& o, const val& options)
     o.terrainTolerance = finiteOption(options, "terrainTolerance", o.terrainTolerance);
     o.latticeSpacing = finiteOption(options, "latticeSpacing", o.latticeSpacing);
     o.stripSizeScale = finiteOption(options, "stripSizeScale", o.stripSizeScale);
+    if (has(options, "terrainPolicy")) {
+        // The desktop's tolerance rule: constant, or scaled with the footprint's target size.
+        const val t = options["terrainPolicy"];
+        const auto mode = stringOption(t, "mode");
+        if (mode == "targetSize") o.terrainPolicy.mode = meshkit::TerrainToleranceMode::TargetSize;
+        else if (mode == "constant" || mode.empty()) o.terrainPolicy.mode = meshkit::TerrainToleranceMode::Constant;
+        else throw std::invalid_argument("Unknown terrainPolicy mode " + mode);
+        o.terrainPolicy.referenceSize = finiteOption(t, "referenceSize", o.terrainPolicy.referenceSize);
+        o.terrainPolicy.minimumTolerance = finiteOption(t, "minimumTolerance", o.terrainPolicy.minimumTolerance);
+        o.terrainPolicy.maximumTolerance = finiteOption(t, "maximumTolerance", o.terrainPolicy.maximumTolerance);
+    }
     o.smoothingPasses = intOption(options, "smoothingPasses", o.smoothingPasses, 0, 10);
     o.coarsenPasses = intOption(options, "coarsenPasses", o.coarsenPasses, 0, 10);
     o.sizingRepairPasses = intOption(options, "sizingRepairPasses", o.sizingRepairPasses, 0, 3);
@@ -283,6 +294,7 @@ val reportObject(const meshkit::JobReport& r)
     resolved.set("strictSizing", o.strictSizing);
     resolved.set("terrainTolerance", o.terrainTolerance);
     resolved.set("latticeSpacing", o.latticeSpacing);
+    resolved.set("terrainPolicy", std::string(o.terrainPolicy.mode == meshkit::TerrainToleranceMode::TargetSize ? "targetSize" : "constant"));
     out.set("resolvedOptions", resolved);
     return out;
 }

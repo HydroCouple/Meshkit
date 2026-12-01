@@ -59,6 +59,8 @@ export interface MeshRequest {
     terrainTolerance?: number;     // >= 0; positive enables terrain certification (raster required)
     latticeSpacing?: number;       // smallest hexagonal seeding lattice spacing, >= 0 (0 off)
     stripSizeScale?: number;       // size bound ÷ a strip's target cell size, > 0 (1.22 under Legacy sizing)
+    /** The terrain tolerance rule: constant (default) or scaled with the footprint's target size (needs terrainTolerance). */
+    terrainPolicy?: {mode?: "constant" | "targetSize"; referenceSize?: number; minimumTolerance?: number; maximumTolerance?: number};
     smoothingPasses?: number;      // 0..10
     coarsenPasses?: number;        // 0..10
     sizingRepairPasses?: number;   // 0..3, default 2
@@ -87,7 +89,7 @@ export interface MeshReport {
   exampleCount: number;
   resolvedOptions: {maximumSize: number; minimumTarget: number; minimumEdge: number; minimumAngleDegrees: number;
     adjacentRatio: number; smoothingPasses: number; coarsenPasses: number; sizingRepairPasses: number;
-    strictSizing: boolean; terrainTolerance: number; latticeSpacing: number};
+    strictSizing: boolean; terrainTolerance: number; latticeSpacing: number; terrainPolicy: "constant" | "targetSize"};
 }
 export type MeshResult =
   | {ok: false; status: string; message: string; code?: string; report?: MeshReport}

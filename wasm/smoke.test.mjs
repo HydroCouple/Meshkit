@@ -204,3 +204,19 @@ test("a conduit strip crosses the bridge: quads along the line, the line kept as
   assert.equal(mesh.runJob({...request, options: {...request.options, cells: "triangles"}}).ok, false);
   assert.equal(mesh.runJob({...request, paths: [{...request.paths[0], stripWidth: 6}, request.paths[1]]}).ok, false);
 });
+
+test("the terrain tolerance rule crosses the bridge: scaled with the target size it refines less; bad rules refused", async () => {
+  const mesh = await create();
+  // A bowl z = (x² + y²) / 20 on 1 m nodes over 20 by 20 m, sized 4, tolerance 0.05.
+  const heights = new Float64Array(21 * 21).map((_, k) => ((k % 21) ** 2 + Math.floor(k / 21) ** 2) / 20);
+  const request = {points: [0,0, 20,0, 20,20, 0,20], paths: [{kind:0,vertices:[0,1,2,3]}], maximumSize: 4,
+    raster: {columns: 21, rows: 21, x: 0, y: 0, dx: 1, dy: 1, heights}, options: {terrainTolerance: 0.05, strictSizing: false}};
+  const constant = mesh.runJob(request),
+    scaled = mesh.runJob({...request, options: {...request.options, terrainPolicy: {mode: "targetSize", referenceSize: 1, maximumTolerance: 1}}});
+  assert.ok(constant.ok && scaled.ok, constant.message + scaled.message);
+  assert.equal(scaled.report.resolvedOptions.terrainPolicy, "targetSize");
+  assert.equal(constant.report.resolvedOptions.terrainPolicy, "constant");
+  assert.ok(scaled.triangles.length < constant.triangles.length, scaled.triangles.length + " vs " + constant.triangles.length);
+  assert.equal(mesh.runJob({...request, options: {...request.options, terrainPolicy: {mode: "sideways"}}}).ok, false);
+  assert.equal(mesh.runJob({...request, options: {...request.options, terrainPolicy: {mode: "targetSize", minimumTolerance: 2, maximumTolerance: 1}}}).ok, false);
+});
