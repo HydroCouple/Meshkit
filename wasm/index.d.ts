@@ -25,6 +25,17 @@ export interface MeshRequest {
    * and `maximumSize` applies. Terrain terms are not available through the bridge.
    */
   sizeField?: {nearSize: number; gradation?: number; areaFloor?: number; maxSize?: number; maxGridCells?: number; regions?: {ring: ArrayLike<number>; h: number}[]};
+  /**
+   * Quad region policies (the desktop's quad region layer and subcatchment regions): a closed ring (flat XY, three or
+   * more pairs) with holes, a scheme, a spacing cap (0: from the size field) and an attribute that becomes the cells'
+   * region id across the ring's constrained component (name it with `labels`). With `cells: "triangles"` regions keep
+   * their outlines and spacing but get no quads.
+   */
+  quadRegions?: {ring: ArrayLike<number>; holes?: ArrayLike<number>[]; attribute?: number;
+    mode?: "auto" | "mapped" | "submapped" | "free" | "trianglesOnly"; requireMapped?: boolean; isBackground?: boolean;
+    spacing?: number; tag?: string}[];
+  /** Prebuilt quad patches (makeSweptPatch / makeBankPairPatch), inserted as given; refused with `cells: "triangles"`. */
+  fixedPatches?: QuadPatch[];
   /** Meshing policy; the native job refuses out-of-range values with code "option". */
   options?: {
     minimumTarget?: number;        // advisory minimum nominal size, >= 0 (0 off)
@@ -43,6 +54,9 @@ export interface MeshRequest {
     retainInputMapping?: boolean;  // default true: fills sourceVertex
     coarseningOrder?: "legacyFlatness" | "resolutionAware";
     cells?: "triangles" | "automaticMixed";
+    automaticBlocks?: boolean;      // automatic open-area quad blocks while planning (default false)
+    maximumAutomaticBlocks?: number; // 1..100000, default 4096
+    maximumPatchCells?: number;     // most cells of one mapped patch, default 250 000
   };
   /** Resource caps; defaults 200 000 cells and vertices, 256 MB workspace. */
   limits?: {maxCells?: number; maxVertices?: number; maxWorkspaceMB?: number};
@@ -52,6 +66,10 @@ export interface MeshReport {
   plannedPatches: number; planningRetries: number; inserted: number; removed: number;
   belowMinimum: number; edgeConflicts: number; sizeConflicts: number; transitionConflicts: number;
   terrainConflicts: number; terrainUnknown: number; largestAdjacentRatio: number; largestTerrainRatio: number;
+  sharedSides: number;
+  /** Patch planning decisions: the region's tag (or "region:<index>"), why, and what it became. */
+  planning: {source: string; reason: string; region: number; required: boolean;
+    disposition: "triangles" | "accepted" | "repaired" | "requiredFailure"; cells: number; repairRounds: number}[];
   exampleCount: number;
   resolvedOptions: {maximumSize: number; minimumTarget: number; minimumEdge: number; minimumAngleDegrees: number;
     adjacentRatio: number; smoothingPasses: number; coarsenPasses: number; sizingRepairPasses: number;
@@ -67,5 +85,14 @@ export type MeshResult =
      vertexMarkers: Int32Array; vertexIds: Float64Array; sourceVertex: Uint32Array;
      labels: {id: number; name: string}[];
      metadata: {horizontalMetresPerUnit: number; verticalMetresPerUnit: number; crs: string; description: string}};
+/** A quad patch in local indices: vertices (flat XY), quads (four indices each), boundary segments (index pairs). */
+export interface QuadPatch {ok?: true; xy: ArrayLike<number>; quads: ArrayLike<number>; boundary: ArrayLike<number>; tag?: string}
+export type PatchResult = (QuadPatch & {ok: true}) | {ok: false; status: string; message: string};
 export default function createMeshKit(options?: {locateFile?: (name: string) => string}):
-  Promise<{runJob(request: MeshRequest): MeshResult}>;
+  Promise<{
+    runJob(request: MeshRequest): MeshResult;
+    /** A swept corridor: the centerline (flat XY) offset ±width/2, `across` quads per station, stations every `along` (0: at vertices). */
+    makeSweptPatch(spec: {centreline: ArrayLike<number>; width: number; across: number; along?: number; tag?: string}): PatchResult;
+    /** A bank-pair corridor: `across` quads between two bank polylines (flat XY), stations every `along` on the longer bank. */
+    makeBankPairPatch(spec: {bankA: ArrayLike<number>; bankB: ArrayLike<number>; across: number; along?: number; tag?: string}): PatchResult;
+  }>;

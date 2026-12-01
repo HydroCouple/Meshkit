@@ -2,6 +2,8 @@
 #include <emscripten/bind.h>
 #include <meshkit/job.hpp>
 #include <meshkit/raster.hpp>
+#include <meshkit/patch.hpp>
+#include <meshkit/regions.hpp>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -88,6 +90,124 @@ void applyOptions(meshkit::JobOptions& o, const val& options)
     if (cells == "automaticMixed") o.cells = meshkit::CellPlan::AutomaticMixed;
     else if (cells == "triangles" || cells.empty()) o.cells = meshkit::CellPlan::Triangles;
     else throw std::invalid_argument("Unknown cells plan " + cells);
+    o.automaticBlocks = boolOption(options, "automaticBlocks", o.automaticBlocks);
+    o.maximumAutomaticBlocks = intOption(options, "maximumAutomaticBlocks", o.maximumAutomaticBlocks, 1, 100000);
+    if (has(options, "maximumPatchCells"))
+        o.maximumPatchCells = static_cast<std::uint64_t>(integer(options["maximumPatchCells"], 1, 4000000, "maximumPatchCells"));
+}
+
+/// A flat XY array of at least `minimum` finite points.
+std::vector<meshkit::Point2> pointsOf(const val& flat, unsigned minimum, const char* what)
+{
+    const auto m = boundedUnsigned(flat["length"], 400000);
+    if (m % 2 || m < 2 * minimum)
+        throw std::invalid_argument(std::string(what) + " needs " + std::to_string(minimum) + " or more XY pairs");
+    std::vector<meshkit::Point2> out;
+    out.reserve(m / 2);
+    for (unsigned j = 0; j < m; j += 2) {
+        const double x = flat[j].as<double>(), y = flat[j + 1].as<double>();
+        if (!std::isfinite(x) || !std::isfinite(y)) throw std::invalid_argument(std::string(what) + " has a nonfinite coordinate");
+        out.push_back({x, y});
+    }
+    return out;
+}
+
+/// A quad region's scheme by name ("auto" when absent).
+meshkit::plan::QuadRegionMode quadRegionMode(const std::string& s)
+{
+    using M = meshkit::plan::QuadRegionMode;
+    if (s.empty() || s == "auto") return M::Auto;
+    if (s == "mapped") return M::Mapped;
+    if (s == "submapped") return M::Submapped;
+    if (s == "free") return M::Free;
+    if (s == "trianglesOnly") return M::TrianglesOnly;
+    throw std::invalid_argument("Unknown quad region mode " + s);
+}
+
+/// A quad patch for JS: local vertices (flat XY), quads (4 indices each), boundary segments (index pairs), tag.
+val patchObject(const meshkit::plan::PatchMesh& p)
+{
+    std::vector<double> xy;
+    std::vector<std::uint32_t> quads, boundary;
+    for (const auto& q : p.xy) xy.insert(xy.end(), {q.x(), q.y()});
+    for (const auto& c : p.quads)
+        quads.insert(quads.end(), {std::uint32_t(c.v0), std::uint32_t(c.v1), std::uint32_t(c.v2), std::uint32_t(c.v3)});
+    for (const auto& s : p.boundarySegments) boundary.insert(boundary.end(), {std::uint32_t(s.first), std::uint32_t(s.second)});
+    val out = val::object();
+    out.set("ok", true);
+    out.set("xy", copyArray(xy));
+    out.set("quads", copyArray(quads));
+    out.set("boundary", copyArray(boundary));
+    out.set("tag", std::string(p.tag));
+    return out;
+}
+
+/// A fixed patch from JS (patchObject's shape); the native job validates it.
+meshkit::plan::PatchMesh patchOf(const val& v)
+{
+    meshkit::plan::PatchMesh p;
+    p.xy = pointsOf(v["xy"], 4, "A fixed patch");
+    const auto n = static_cast<unsigned>(p.xy.size());
+    const val quads = v["quads"], boundary = v["boundary"];
+    const auto q = boundedUnsigned(quads["length"], 1600000), b = boundedUnsigned(boundary["length"], 1600000);
+    if (q % 4 || !q) throw std::invalid_argument("A fixed patch needs quads of four vertex indices");
+    if (b % 2 || b < 8) throw std::invalid_argument("A fixed patch needs boundary segments");
+    for (unsigned i = 0; i < q; i += 4) {
+        meshkit::plan::MeshTriangle c;
+        c.v0 = int(boundedUnsigned(quads[i], n - 1));
+        c.v1 = int(boundedUnsigned(quads[i + 1], n - 1));
+        c.v2 = int(boundedUnsigned(quads[i + 2], n - 1));
+        c.v3 = int(boundedUnsigned(quads[i + 3], n - 1));
+        p.quads.push_back(c);
+    }
+    for (unsigned i = 0; i < b; i += 2)
+        p.boundarySegments.push_back({int(boundedUnsigned(boundary[i], n - 1)), int(boundedUnsigned(boundary[i + 1], n - 1))});
+    p.tag = stringOption(v, "tag");
+    return p;
+}
+
+val failureObject(const std::string& message)
+{
+    val failure = val::object();
+    failure.set("ok", false);
+    failure.set("status", std::string("failed"));
+    failure.set("message", message);
+    return failure;
+}
+
+/// The desktop's swept corridor: a centerline offset ±width/2 and cut into `across` quads per station.
+val sweptPatch(val input)
+{
+    try {
+        meshkit::plan::SweptPatch p;
+        p.centreline = pointsOf(input["centreline"], 2, "A corridor centerline");
+        p.width = finiteOption(input, "width", 0);
+        p.across = intOption(input, "across", 0, 1, 100000);
+        p.along = finiteOption(input, "along", 0);
+        p.tag = stringOption(input, "tag");
+        if (const auto e = meshkit::plan::validate(p); !e.empty()) return failureObject(e);
+        meshkit::plan::Text err;
+        const auto patch = meshkit::plan::makeSweptPatch(p, &err);
+        if (!err.empty()) return failureObject(err);
+        return patchObject(patch);
+    } catch (const std::exception& e) { return failureObject(e.what()); }
+}
+
+/// The desktop's bank-pair corridor: the quads between two bank polylines.
+val bankPairPatch(val input)
+{
+    try {
+        meshkit::plan::BankPairPatch p;
+        p.bankA = pointsOf(input["bankA"], 2, "A corridor bank");
+        p.bankB = pointsOf(input["bankB"], 2, "A corridor bank");
+        p.across = intOption(input, "across", 0, 1, 100000);
+        p.along = finiteOption(input, "along", 0);
+        p.tag = stringOption(input, "tag");
+        meshkit::plan::Text err;
+        const auto patch = meshkit::plan::makeBankPairPatch(p, &err);
+        if (!err.empty()) return failureObject(err);
+        return patchObject(patch);
+    } catch (const std::exception& e) { return failureObject(e.what()); }
 }
 
 template<typename T>
@@ -127,6 +247,21 @@ val reportObject(const meshkit::JobReport& r)
     out.set("terrainUnknown", static_cast<double>(r.terrainUnknown));
     out.set("largestAdjacentRatio", r.largestAdjacentRatio);
     out.set("largestTerrainRatio", r.largestTerrainRatio);
+    out.set("sharedSides", static_cast<double>(r.sharedSides));
+    val planning = val::array();
+    for (const auto& d : r.planning) {
+        using D = meshkit::plan::PatchDisposition;
+        val e = val::object();
+        e.set("source", std::string(d.source));
+        e.set("reason", std::string(d.reason));
+        e.set("region", d.region);
+        e.set("required", d.required);
+        e.set("disposition", std::string(d.disposition == D::Accepted ? "accepted" : d.disposition == D::Repaired ? "repaired" : d.disposition == D::RequiredFailure ? "requiredFailure" : "triangles"));
+        e.set("cells", static_cast<double>(d.cells));
+        e.set("repairRounds", d.repairRounds);
+        planning.call<void>("push", e);
+    }
+    out.set("planning", planning);
     out.set("exampleCount", static_cast<double>(r.examples.size()));
     val resolved = val::object();
     const auto& o = r.resolvedOptions;
@@ -189,6 +324,34 @@ val generate(val input)
             seed.region = static_cast<std::int32_t>(integer(regions[i]["region"], -2147483648.0, 2147483647.0, "region id"));
             request.regions.push_back(seed);
         }
+    }
+    if (has(input, "quadRegions")) {
+        // Quad region policies: outline, holes, scheme, spacing cap and the region id (labels name it).
+        const val regions = input["quadRegions"];
+        const auto n = boundedUnsigned(regions["length"], 100000);
+        for (unsigned i = 0; i < n; ++i) {
+            const val r = regions[i];
+            meshkit::plan::QuadRegion q;
+            q.ring = meshkit::plan::Polygon(pointsOf(r["ring"], 3, "A quad region ring"));
+            if (has(r, "holes")) {
+                const val holes = r["holes"];
+                const auto h = boundedUnsigned(holes["length"], 100000);
+                for (unsigned k = 0; k < h; ++k) q.holes.push_back(meshkit::plan::Polygon(pointsOf(holes[k], 3, "A quad region hole")));
+            }
+            if (has(r, "attribute"))
+                q.attribute = static_cast<std::int32_t>(integer(r["attribute"], -2147483648.0, 2147483647.0, "quad region attribute"));
+            q.mode = quadRegionMode(stringOption(r, "mode"));
+            q.requireMapped = boolOption(r, "requireMapped", false);
+            q.isBackground = boolOption(r, "isBackground", false);
+            q.spacing = finiteOption(r, "spacing", 0);
+            q.tag = stringOption(r, "tag");
+            request.quadRegions.push_back(std::move(q));
+        }
+    }
+    if (has(input, "fixedPatches")) {
+        const val patches = input["fixedPatches"];
+        const auto n = boundedUnsigned(patches["length"], 100000);
+        for (unsigned i = 0; i < n; ++i) request.fixedPatches.push_back(patchOf(patches[i]));
     }
     if (has(input, "metadata")) {
         const val m = input["metadata"];
@@ -305,13 +468,12 @@ val generate(val input)
 val run(val input)
 {
     try { return generate(input); }
-    catch (const std::exception& e) {
-        val failure = val::object();
-        failure.set("ok", false);
-        failure.set("status", std::string("failed"));
-        failure.set("message", std::string(e.what()));
-        return failure;
-    }
+    catch (const std::exception& e) { return failureObject(e.what()); }
 }
 }
-EMSCRIPTEN_BINDINGS(meshkit_browser) { emscripten::function("runJob", &run); }
+EMSCRIPTEN_BINDINGS(meshkit_browser)
+{
+    emscripten::function("runJob", &run);
+    emscripten::function("makeSweptPatch", &sweptPatch);
+    emscripten::function("makeBankPairPatch", &bankPairPatch);
+}

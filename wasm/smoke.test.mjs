@@ -94,6 +94,49 @@ test("authored heights and flatElevation work without a raster", async () => {
   assert.equal(result.xyz[result.sourceVertex[4]*3+2], 42);
 });
 
+test("quad regions, fixed corridor patches, open blocks and planning decisions cross the bridge", async () => {
+  const mesh = await create();
+  const square = {points: [0,0, 100,0, 100,100, 0,100], paths: [{kind:0,marker:1,vertices:[0,1,2,3]}], maximumSize: 10, options: {cells: "automaticMixed", strictSizing: false}};
+  // A mapped region: its quads carry the region id, which labels name.
+  const region = mesh.runJob({...square, labels: [{id: 9, name: "pond"}], quadRegions: [{ring: [20,20, 60,20, 60,60, 20,60], attribute: 9, mode: "mapped", spacing: 5, tag: "pond"}]});
+  assert.ok(region.ok, region.message);
+  assert.ok(region.quads.length > 0, "the region holds quads");
+  assert.ok([...region.quadRegion].every((r) => r === 9));
+  assert.ok(region.report.planning.some((d) => d.source === "pond" && (d.disposition === "accepted" || d.disposition === "repaired")), JSON.stringify(region.report.planning));
+  // Triangles only: the region keeps its outline (delivered constraint edges) but delivers no quads.
+  const outline = mesh.runJob({...square, options: {cells: "triangles", strictSizing: false}, quadRegions: [{ring: [20,20, 60,20, 60,60, 20,60], attribute: 9, mode: "trianglesOnly", spacing: 5}]});
+  assert.ok(outline.ok, outline.message);
+  assert.equal(outline.quads.length, 0);
+  const onRing = (v) => Math.abs(outline.xyz[3 * v + 1] - 20) < 1e-9 && outline.xyz[3 * v] >= 20 && outline.xyz[3 * v] <= 60;
+  let ringEdges = 0;
+  for (let i = 0; i < outline.edgeVertices.length; i += 2) if (onRing(outline.edgeVertices[i]) && onRing(outline.edgeVertices[i + 1])) ringEdges++;
+  assert.ok(ringEdges >= 4, "the outline is a constraint");
+  assert.equal(outline.report.planning[0].disposition, "triangles");
+  // A swept corridor patch, inserted as given.
+  const swept = mesh.makeSweptPatch({centreline: [10,80, 90,80], width: 8, across: 2, along: 10, tag: "street"});
+  assert.ok(swept.ok, swept.message);
+  assert.equal(swept.quads.length / 4, 16);
+  assert.equal(swept.tag, "street");
+  const corridor = mesh.runJob({...square, fixedPatches: [swept]});
+  assert.ok(corridor.ok, corridor.message);
+  assert.equal(corridor.quads.length / 4, 16);
+  const refused = mesh.runJob({...square, options: {cells: "triangles"}, fixedPatches: [swept]});
+  assert.equal(refused.ok, false);
+  // A bank pair between two banks; an invalid spec is refused, not crashed.
+  const banks = mesh.makeBankPairPatch({bankA: [10,30, 90,30], bankB: [10,40, 90,42], across: 3, along: 10});
+  assert.ok(banks.ok, banks.message);
+  assert.equal(banks.quads.length / 4 % 3, 0);
+  assert.equal(mesh.makeSweptPatch({centreline: [0,0], width: 1, across: 1}).ok, false);
+  // Automatic open blocks plan quads in open ground large enough for a block at the bounded size.
+  const open = {points: [0,0, 400,0, 400,400, 0,400], paths: [{kind:0,marker:1,vertices:[0,1,2,3]}], maximumSize: 10};
+  const blocks = mesh.runJob({...open, options: {cells: "automaticMixed", automaticBlocks: true, strictSizing: false}});
+  assert.ok(blocks.ok, blocks.message);
+  assert.ok(blocks.quads.length > 0, "open blocks deliver quads");
+  const none = mesh.runJob({...open, options: {cells: "automaticMixed", automaticBlocks: false, strictSizing: false}});
+  assert.equal(none.quads.length, 0, "no blocks without automaticBlocks");
+  assert.equal(mesh.runJob({...square, quadRegions: [{ring: [20,20, 60,20, 60,60, 20,60], mode: "nonsense"}]}).ok, false);
+});
+
 test("an out-of-range option and a stale request shape are refused, not crashed", async () => {
   const mesh = await create();
   const bad = mesh.runJob({...base, options: {minimumAngleDegrees: 40}});
