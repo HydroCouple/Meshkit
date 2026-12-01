@@ -157,6 +157,28 @@ struct JobOptions {
      * minimum cell sizes.
      */
     double minimumTerrainLineLength = 0;
+    /**
+     * @brief Streets and ditches, as the desktop generator's quadsBetweenBreaklines; default
+     * false, as the generator's. Needs CellPlan::AutomaticMixed (with triangles it is off, as the
+     * desktop turns it off without quads) and Providers::elevation, which samples the ground.
+     *
+     * After every other patch is placed and the terrain lines are prepared (see
+     * JobRequest::terrainLines), two kept pieces that face each other become a bank-pair quad
+     * strip (plan::makeBankPairPatch) whose long sides are the two pieces: within 20 degrees of
+     * parallel, 2h to W apart (h the floor size; W = max(10 H, 8h) with H = maximumSize /
+     * stripSizeScale, else 40h), with no other constraint, patch, node or piece between them, the
+     * separation changing by at most a quarter from one station to the next (stations every h),
+     * for at least three separations and, once a quarter separation is given up at each end,
+     * four stations, and lower between them than outside both (elevations summed over the
+     * stations, sampled at the middle and min(half the separation, 2h) beyond each piece, with at
+     * least half the stations sampled). Pairs go longest first and never share a portion of a
+     * piece. A strip has at least two rows, its cells no larger than the size at its middle, at
+     * its banks and caps and their clearance from other features; one that does not fit, as a
+     * conduit strip would not, is dropped (one whose ring does not match its neighbors too, and
+     * the attempt is run again without it). The lines are then prepared again, so what remains of
+     * them keeps clear of the strips. JobReport::planning lists every pair as "terrain bank pair".
+     */
+    bool quadsBetweenBreaklines = false;
     Limits limits; ///< Resource caps of the job.
 };
 /**
@@ -236,8 +258,9 @@ struct JobRequest {
      * with marker 0: constrained, delivered as edges, but no region barrier. With #sizeField the
      * lines the job would keep before strip and patch placement (prepared at the minimum target,
      * or all lines when it is 0, as the desktop's previewTerrainBreaklines()) are added to its
-     * SizeFieldOptions::steps. JobReport counts the lines given, the pieces kept and the lines
-     * dropped.
+     * SizeFieldOptions::steps. With JobOptions::quadsBetweenBreaklines, facing pieces may become
+     * bank-pair strips, and the lines are then prepared again around them. JobReport counts the
+     * lines given, the pieces kept and the lines dropped.
      */
     std::vector<std::vector<Point2>> terrainLines;
     /**
@@ -365,6 +388,15 @@ struct JobReport : OperationReport {
      * @brief Conduit strip runs left as constrained lines; #planning gives the reasons.
      */
     std::uint64_t stripsPlaced = 0, stripsDropped = 0;
+    /**
+     * @var breaklineStrips
+     * @brief Bank-pair strips meshed as quads between facing terrain lines
+     * (JobOptions::quadsBetweenBreaklines).
+     * @var breaklineStripsDropped
+     * @brief Facing pairs whose strip did not fit, left to the terrain lines; #planning gives the
+     * reasons.
+     */
+    std::uint64_t breaklineStrips = 0, breaklineStripsDropped = 0;
     /**
      * @var terrainLines
      * @brief Lines in JobRequest::terrainLines.

@@ -34,7 +34,11 @@ component. `JobRequest::terrainLines` takes dense terrain break lines (for
 example from `extractTerrainLines` and `rankTerrainLines`); as the desktop
 generator, the job cuts them back from everything else, simplifies them and keeps
 the pieces that are long and clear enough as `Terrain` paths: constrained and
-delivered like lines, but they do not bound region components. Conflicting seeds fail. Source points outside the retained domain or
+delivered like lines, but they do not bound region components. With
+`JobOptions::quadsBetweenBreaklines` (off by default, mixed cells only), kept
+pieces that face each other with lower ground between them (sampled from
+`Providers::elevation`) first become bank-pair quad strips, as the desktop's
+streets and ditches, and the lines are prepared again around them. Conflicting seeds fail. Source points outside the retained domain or
 inside a hole fail rather than disappearing silently. Dense raw terrain samples
 should be supplied through terrain providers, not declared as mandatory pins.
 

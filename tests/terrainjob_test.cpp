@@ -8,6 +8,7 @@
 #include "meshkit/patch.hpp"
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #define CHECK(x)                                                                                   \
@@ -321,6 +322,266 @@ void patchesFirst()
             }
     CHECK(withLine.report.terrainLinesKept >= 1);
 }
+// Streets and ditches (JobOptions::quadsBetweenBreaklines), as the desktop generator's facing
+// break-line pairs. A street: curbs along y = 44 and y = 52 from x = 30 to 170, points every 1
+// (kept and simplified to their ends), ground lowest midway (z = min(|y - 48|, 6)). h = 2, size 10:
+// the curbs are 8 apart (2h to max(10 * 10, 8h) = 100), stations every 2 from s = 1 to 139, one
+// station given up at each end (a quarter of 8 over 2): banks 33 to 167. Two rows (8 / 10 rounds to
+// 1), along min(10, 2 * 8 / 2) = 8, so 17 stations of 134 / 17: 34 quads. The curbs, under the
+// strip and within D = 5.5 of its ends, are then dropped.
+JobRequest street()
+{
+    auto r = domain();
+    r.options.cells = CellPlan::AutomaticMixed;
+    r.options.quadsBetweenBreaklines = true;
+    r.terrainLines = {dense({30, 44}, {170, 44}, 1), dense({30, 52}, {170, 52}, 1)};
+    return r;
+}
+Providers ground(std::function<double(double, double)> z)
+{
+    Providers p;
+    p.elevation = std::move(z);
+    return p;
+}
+JobResult run(const JobRequest &r, const Providers &p)
+{
+    auto result = runJob(r, p);
+    if (!result.report.complete())
+        throw std::runtime_error(result.report.code + ": " + result.report.message);
+    CHECK(validateMesh(result.mesh).complete() && result.report.constraintAuditPassed);
+    return result;
+}
+const auto trough = [](double, double y) { return std::min(std::abs(y - 48), 6.); };
+void streetBetweenCurbs()
+{
+    auto result = run(street(), ground(trough));
+    CHECK(result.report.breaklineStrips == 1 && result.report.breaklineStripsDropped == 0);
+    CHECK(result.report.counts.quads == 34);
+    CHECK(result.report.terrainLines == 2 && result.report.terrainLinesKept == 0 &&
+          result.report.terrainLinesDropped == 2 && terrainPaths(result) == 0);
+    bool recorded = false;
+    for (const auto &d : result.report.planning)
+        recorded |= d.source == "terrain bank pair" &&
+                    d.disposition == plan::PatchDisposition::Accepted && d.cells == 34;
+    CHECK(recorded);
+    // Every quad corner on a bank or the middle row, between the trimmed ends; the banks' quad
+    // sides add up to 134 on each curb.
+    double banks = 0;
+    for (const auto &c : result.mesh.cells)
+        if (c.count == 4)
+            for (int k = 0; k < 4; ++k) {
+                const auto a = result.mesh.vertices[c.vertices[k]],
+                           b = result.mesh.vertices[c.vertices[(k + 1) % 4]];
+                CHECK(a.x > 33 - 1e-9 && a.x < 167 + 1e-9);
+                CHECK(std::abs(a.y - 44) < 1e-9 || std::abs(a.y - 48) < 1e-9 ||
+                      std::abs(a.y - 52) < 1e-9);
+                if ((std::abs(a.y - 44) < 1e-9 && std::abs(b.y - 44) < 1e-9) ||
+                    (std::abs(a.y - 52) < 1e-9 && std::abs(b.y - 52) < 1e-9))
+                    banks += std::hypot(b.x - a.x, b.y - a.y);
+            }
+    CHECK(std::abs(banks - 268) < 1e-9);
+    // Without the flag, with triangles only or without an elevation provider: triangles, and the
+    // curbs stay terrain lines.
+    for (int variant = 0; variant < 3; ++variant) {
+        auto r = street();
+        Providers p = ground(trough);
+        if (variant == 0)
+            r.options.quadsBetweenBreaklines = false;
+        else if (variant == 1)
+            r.options.cells = CellPlan::Triangles;
+        else
+            p = {};
+        result = run(r, p);
+        CHECK(result.report.counts.quads == 0 && result.report.breaklineStrips == 0);
+        CHECK(result.report.terrainLinesKept == 2 && terrainPaths(result) == 2);
+    }
+}
+// The trough rule: the ground between the curbs must be lower than outside both, summed over the
+// stations with all three samples finite, at least half of them. A ridge or flat ground gives no
+// strip. With the ground unknown on y = 40 (where the stations sample beside the lower curb) past
+// x = 60, 14 of the 68 stations are sampled: no strip; past x = 120, 44 are: a strip.
+void elevationRule()
+{
+    auto none = [](const JobResult &result) {
+        return result.report.breaklineStrips == 0 && result.report.breaklineStripsDropped == 0 &&
+               result.report.counts.quads == 0 && result.report.terrainLinesKept == 2;
+    };
+    CHECK(none(run(street(), ground([](double x, double y) { return -trough(x, y); }))));
+    CHECK(none(run(street(), ground([](double, double) { return 3.; }))));
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    CHECK(none(run(street(), ground([&](double x, double y) {
+        return y == 40 && x > 60 ? nan : trough(x, y);
+    }))));
+    const auto part = run(street(), ground([&](double x, double y) {
+        return y == 40 && x > 120 ? nan : trough(x, y);
+    }));
+    CHECK(part.report.breaklineStrips == 1 && part.report.counts.quads == 34);
+}
+// Pairs that do not face or are too far apart are not joined. With size 4 the reach is
+// max(10 * 4, 8h) = 40: curbs 30 apart become a strip (four stations given up at each end, banks
+// 39 to 161; round(30 / 4) = 8 rows, ceil(122 / 4) = 31 stations: 248 quads), curbs 44 apart do
+// not; with the size bound doubled and a strip size scale of 2 the strip is the same. Lines 25
+// degrees apart, more than 20, or side by side without overlapping do not face.
+void notFacing()
+{
+    auto wide = [](double y0, double y1) {
+        auto r = street();
+        r.options.maximumSize = 4;
+        r.terrainLines = {dense({30, y0}, {170, y0}, 1), dense({30, y1}, {170, y1}, 1)};
+        return r;
+    };
+    const auto valley = ground([](double, double y) { return std::min(std::abs(y - 50), 30.); });
+    auto result = run(wide(35, 65), valley);
+    CHECK(result.report.breaklineStrips == 1 && result.report.counts.quads == 248);
+    auto scaled = wide(35, 65);
+    scaled.options.maximumSize = 8;
+    scaled.options.stripSizeScale = 2;
+    CHECK(run(scaled, valley).report.counts.quads == 248);
+    result = run(wide(28, 72), valley);
+    CHECK(result.report.breaklineStrips == 0 && result.report.counts.quads == 0 &&
+          result.report.terrainLinesKept == 2);
+    const double slope = std::tan(25 * 3.141592653589793 / 180);
+    auto angled = street();
+    angled.terrainLines = {dense({40, 42}, {140, 42}, 1),
+                           dense({40, 50}, {140, 50 + 100 * slope}, 1)};
+    result = run(angled, ground(trough));
+    CHECK(result.report.breaklineStrips == 0 && result.report.counts.quads == 0 &&
+          result.report.terrainLinesKept == 2);
+    auto apart = street();
+    apart.terrainLines = {dense({20, 44}, {80, 44}, 1), dense({120, 52}, {180, 52}, 1)};
+    result = run(apart, ground(trough));
+    CHECK(result.report.breaklineStrips == 0 && result.report.terrainLinesKept == 2);
+    // Lines every 0.25 are cut back only D = 2 + 0.5 + 1 = 3.5 from each other, so curbs 3.6
+    // apart are both kept, but closer than 2h = 4: no strip; 4.4 apart: a strip.
+    auto close = [&](double gap) {
+        auto r = street();
+        r.terrainLines = {dense({30, 48 - gap / 2}, {170, 48 - gap / 2}, .25),
+                          dense({30, 48 + gap / 2}, {170, 48 + gap / 2}, .25)};
+        return run(r, ground(trough));
+    };
+    result = close(3.6);
+    CHECK(result.report.breaklineStrips == 0 && result.report.terrainLinesKept == 2);
+    CHECK(close(4.4).report.breaklineStrips == 1);
+    // A curb that jogs out by 3 at x = 100 (8 then 11 from the other): the separation changes by
+    // more than a quarter between two stations, so the street is two strips, one each side of the
+    // jog, not one across it.
+    auto jog = street();
+    Line upper = dense({30, 52}, {100, 52}, 1);
+    for (const auto &part : {dense({100, 52}, {100, 55}, 1), dense({100, 55}, {170, 55}, 1)})
+        upper.insert(upper.end(), part.begin() + 1, part.end());
+    jog.terrainLines = {dense({30, 44}, {170, 44}, 1), upper};
+    CHECK(run(jog, ground(trough)).report.breaklineStrips == 2);
+    // A manhole midway in the street splits it: the curbs are cut back around the node (x = 97
+    // to 103) and its cross blocks the rays beside it, so each side gets its own strip clear of
+    // the node, banks 33 to 93 and 107 to 167 (8 stations, 16 quads each).
+    auto manhole = street();
+    manhole.points.push_back({100, 48});
+    result = run(manhole, ground(trough));
+    CHECK(result.report.breaklineStrips == 2 && result.report.counts.quads == 32);
+    for (const auto &c : result.mesh.cells)
+        if (c.count == 4)
+            for (int k = 0; k < 4; ++k)
+                CHECK(std::abs(result.mesh.vertices[c.vertices[k]].x - 100) > 2);
+}
+// A pair whose strip does not fit is dropped and its curbs stay terrain lines. Curbs 16 apart (y =
+// 40 and 56) with a short line across the middle (x = 100, y = 47 to 49): parallel to the rays it
+// does not block them, and 7 from the curbs (more than D = 5.5) it does not cut them, but it lies
+// inside the strip. Without it, a minimum edge of 9 refuses the strip's 8-long cells. A node
+// midway (x = 100, y = 48), 8 from the curbs, does not cut them, but its cross blocks the rays at
+// x = 99 and 101: two strips beside it (banks 35 to 93 and 107 to 165), none over it.
+void dropped()
+{
+    auto r = street();
+    r.terrainLines = {dense({30, 40}, {170, 40}, 1), dense({30, 56}, {170, 56}, 1)};
+    const auto wide = ground([](double, double y) { return std::min(std::abs(y - 48), 10.); });
+    auto check = [&](const JobRequest &request, const std::string &reason) {
+        const auto result = run(request, wide);
+        CHECK(result.report.breaklineStrips == 0 && result.report.breaklineStripsDropped == 1);
+        CHECK(result.report.counts.quads == 0 && result.report.terrainLinesKept == 2);
+        bool recorded = false;
+        for (const auto &d : result.report.planning)
+            recorded |= d.source == "terrain bank pair" &&
+                        d.disposition == plan::PatchDisposition::Triangles && d.cells == 0 &&
+                        std::string(d.reason).find(reason) != std::string::npos;
+        CHECK(recorded);
+    };
+    CHECK(run(r, wide).report.breaklineStrips == 1);
+    auto across = r;
+    across.points.insert(across.points.end(), {{100, 47}, {100, 49}});
+    across.paths.push_back({{4, 5}, PathKind::Line});
+    check(across, "another constraint lies inside it");
+    auto shortEdges = r;
+    shortEdges.options.minimumEdge = 9;
+    check(shortEdges, "shorter than the required minimum edge");
+    auto node = r;
+    node.points.push_back({100, 48});
+    const auto split = run(node, wide);
+    CHECK(split.report.breaklineStrips == 2 && split.report.breaklineStripsDropped == 0);
+}
+// With a conduit strip across the street (x = 100, width 4; 72 quads along y = 14 to 86): the
+// conduit strip is placed first, the curbs are cut back from it (to x = 92 and from 108), and each
+// side of the street becomes a bank-pair strip clear of it (banks 33 to 89 and 111 to 167, 14
+// quads each). Without the flag only the conduit strip has quads.
+void withConduitStrip()
+{
+    auto r = street();
+    r.points.insert(r.points.end(), {{100, 10}, {100, 90}});
+    r.pointMarkers = {0, 0, 0, 0, 1, 1};
+    r.paths.push_back({{4, 5}, PathKind::Line, 7, 3});
+    r.stripWidths = {0, 4};
+    auto result = run(r, ground(trough));
+    CHECK(result.report.stripsPlaced == 1 && result.report.breaklineStrips == 2);
+    std::size_t bankPairs = 0, conduits = 0;
+    for (const auto &d : result.report.planning) {
+        bankPairs += d.source == "terrain bank pair" &&
+                     d.disposition == plan::PatchDisposition::Accepted;
+        conduits += d.source.rfind("conduit:", 0) == 0;
+    }
+    CHECK(bankPairs == 2 && conduits == 1);
+    std::size_t conduitQuads = 0, streetQuads = 0;
+    for (const auto &c : result.mesh.cells)
+        if (c.count == 4) {
+            double x = 0;
+            for (int k = 0; k < 4; ++k)
+                x += result.mesh.vertices[c.vertices[k]].x / 4;
+            (std::abs(x - 100) < 2 ? conduitQuads : streetQuads)++;
+        }
+    r.options.quadsBetweenBreaklines = false;
+    const auto plain = run(r, ground(trough));
+    CHECK(plain.report.stripsPlaced == 1 && plain.report.breaklineStrips == 0);
+    CHECK(conduitQuads == 72 && plain.report.counts.quads == 72 && streetQuads == 28);
+    CHECK(plain.report.terrainLinesKept == 4 && result.report.terrainLinesKept == 0);
+    // An 8-wide conduit strip across the street with h = 1 (D = 4.5): the curbs end at x = 91
+    // and from 109, the caps 7.5 from its sides but 11.5 from its line. As the desktop, the
+    // street's strips are sized by the caller's line, not the conduit strip's side: cells 8 long,
+    // ceil(56 / 8) = 7 stations, 14 quads each.
+    auto wider = r;
+    wider.options.quadsBetweenBreaklines = true;
+    wider.options.minimumTarget = 1;
+    wider.stripWidths = {0, 8};
+    result = run(wider, ground(trough));
+    CHECK(result.report.stripsPlaced == 1 && result.report.breaklineStrips == 2);
+    streetQuads = 0;
+    for (const auto &c : result.mesh.cells)
+        if (c.count == 4) {
+            double x = 0;
+            for (int k = 0; k < 4; ++k)
+                x += result.mesh.vertices[c.vertices[k]].x / 4;
+            streetQuads += std::abs(x - 100) > 4;
+        }
+    CHECK(streetQuads == 28);
+    // A conduit strip along the middle of a 30-wide street (y = 50, width 4), 13 from each curb:
+    // the curbs are kept, and the strip blocks the rays between them, so no pair is found.
+    auto middle = r;
+    middle.options.quadsBetweenBreaklines = true;
+    middle.options.maximumSize = 4;
+    middle.points[4] = {40, 50};
+    middle.points[5] = {160, 50};
+    middle.terrainLines = {dense({30, 35}, {170, 35}, 1), dense({30, 65}, {170, 65}, 1)};
+    result = run(middle, ground([](double, double y) { return std::min(std::abs(y - 50), 30.); }));
+    CHECK(result.report.stripsPlaced == 1 && result.report.terrainLinesKept == 2);
+    CHECK(result.report.breaklineStrips == 0 && result.report.breaklineStripsDropped == 0);
+}
 int main()
 {
     try {
@@ -330,6 +591,11 @@ int main()
         sizeFieldSteps();
         selfAndPatch();
         patchesFirst();
+        streetBetweenCurbs();
+        elevationRule();
+        notFacing();
+        dropped();
+        withConduitStrip();
         std::cout << "terrain line jobs passed\n";
         return 0;
     } catch (const std::exception &e) {

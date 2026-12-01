@@ -283,3 +283,21 @@ test("terrain lines cross the bridge: kept as alignment-only edges that do not b
   assert.equal(barrier.terrainEdgeVertices.length, 0);
   assert.equal(mesh.runJob({...square, terrainLines: lines, options: {minimumTerrainLineLength: -1}}).ok, false);
 });
+
+test("quads between facing terrain lines: a street between its curbs on a raster", async () => {
+  const mesh = await create();
+  // Ground lowest midway between the curbs (y = 44 and 52), a node grid every 1 over the domain.
+  const heights = new Float64Array(201 * 101).map((_, k) => Math.min(Math.abs(Math.floor(k / 201) - 48), 6));
+  const curb = (y) => Array.from({length: 141}, (_, k) => [30 + k, y]).flat();
+  const street = {points: [0,0, 200,0, 200,100, 0,100], paths: [{kind:0,vertices:[0,1,2,3]}], maximumSize: 10,
+    raster: {columns: 201, rows: 101, x: 0, y: 0, dx: 1, dy: 1, heights}, terrainLines: [curb(44), curb(52)]};
+  const options = {cells: "automaticMixed", minimumTarget: 2, strictSizing: false};
+  const strip = mesh.runJob({...street, options: {...options, quadsBetweenBreaklines: true}});
+  assert.ok(strip.ok, strip.message);
+  assert.deepEqual([strip.report.breaklineStrips, strip.report.breaklineStripsDropped, strip.quads.length / 4], [1, 0, 34]);
+  assert.ok(strip.report.planning.some((d) => d.source === "terrain bank pair" && d.disposition === "accepted"));
+  assert.equal(strip.report.terrainLinesKept, 0, "the curbs are the strip's sides now");
+  const plain = mesh.runJob({...street, options});
+  assert.ok(plain.ok, plain.message);
+  assert.deepEqual([plain.report.breaklineStrips, plain.quads.length, plain.report.terrainLinesKept], [0, 0, 2]);
+});

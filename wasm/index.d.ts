@@ -52,7 +52,8 @@ export interface MeshRequest {
    * Terrain break lines (flat XY, two or more pairs each; a loop repeats its first point), e.g. from extractTerrainLines and
    * rankTerrainLines. As the desktop generator, each is cut back from the other constraints, strips, patches and nodes,
    * simplified, split where it folds back and kept when at least `options.minimumTerrainLineLength` long; kept pieces are
-   * mesh edges (`terrainEdgeVertices`) that do not bound regions. With `sizeField` they are its steps.
+   * mesh edges (`terrainEdgeVertices`) that do not bound regions. With `sizeField` they are its steps. With
+   * `options.quadsBetweenBreaklines`, facing pieces may become bank-pair quad strips first.
    */
   terrainLines?: ArrayLike<number>[];
   /** Meshing policy; the native job refuses out-of-range values with code "option". */
@@ -79,6 +80,13 @@ export interface MeshRequest {
     coarseningOrder?: "legacyFlatness" | "resolutionAware";
     cells?: "triangles" | "automaticMixed";
     automaticBlocks?: boolean;      // automatic open-area quad blocks while planning (default false)
+    /**
+     * Streets and ditches, as the desktop's "Quads between facing break lines" (default false): two kept terrain line
+     * pieces that face each other, near-parallel, with nothing between them and lower ground (sampled from `raster`)
+     * between them than outside both, become a bank-pair quad strip. Needs `cells: "automaticMixed"` (off with
+     * triangles) and a raster.
+     */
+    quadsBetweenBreaklines?: boolean;
     maximumAutomaticBlocks?: number; // 1..100000, default 4096
     maximumPatchCells?: number;     // most cells of one mapped patch, default 250 000
   };
@@ -88,6 +96,8 @@ export interface MeshRequest {
 export interface MeshReport {
   algorithmVersion: string; constraintAuditPassed: boolean; constraintSegments: number;
   plannedPatches: number; planningRetries: number; inserted: number; removed: number; latticeSeeds: number; stripsPlaced: number; stripsDropped: number;
+  /** Bank-pair strips placed between facing terrain lines, and facing pairs whose strip did not fit (see planning). */
+  breaklineStrips: number; breaklineStripsDropped: number;
   /** Terrain lines given, pieces kept (a line cut around a constraint gives several) and lines with no piece kept. */
   terrainLines: number; terrainLinesKept: number; terrainLinesDropped: number;
   belowMinimum: number; edgeConflicts: number; sizeConflicts: number; transitionConflicts: number;

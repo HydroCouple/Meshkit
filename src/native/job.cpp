@@ -375,6 +375,44 @@ double floorSize(const JobRequest &r, const std::vector<Point2> &nodes,
         hs = o.maximumSize > 0 ? o.maximumSize / o.stripSizeScale : 1;
     return .25 * hs;
 }
+// The desktop's StripChecker::misfit: why a strip ring does not fit, or empty. Its corners lie in
+// the domain, its edges are hMin clear of the checker's pieces not owned by `ignore`, and no node,
+// other constraint (owner other than `ignore` and -3, the strip rings) or strip ring lies inside.
+std::string stripMisfit(const std::vector<Point2> &ring, int ignore, DomainIndex &domain,
+                        const Bins &checker, const std::vector<Point2> &nodes,
+                        const std::vector<std::vector<Point2>> &rings, double hMin)
+{
+    for (auto q : ring)
+        if (!domain.contains(q))
+            return "it reaches the edge of the meshing domain or a hole (keep it inside, a "
+                   "minimum cell size away)";
+    for (std::size_t k = 0; k < ring.size(); ++k)
+        if (checker.near(ring[k], ring[(k + 1) % ring.size()], hMin, ignore))
+            return "it crosses or crowds another constraint or strip (keep a minimum cell "
+                   "size apart)";
+    double x0 = ring[0].x(), y0 = ring[0].y(), x1 = x0, y1 = y0;
+    for (auto q : ring) {
+        x0 = std::min(x0, q.x());
+        x1 = std::max(x1, q.x());
+        y0 = std::min(y0, q.y());
+        y1 = std::max(y1, q.y());
+    }
+    auto inBox = [&](Point2 q) {
+        return q.x() >= x0 && q.x() <= x1 && q.y() >= y0 && q.y() <= y1;
+    };
+    for (auto q : nodes)
+        if (inBox(q) && inRing(ring, q))
+            return "a node lies inside it";
+    if (checker.any(x0, y0, x1, y1, [&](Point2 a, Point2 b, int owner) {
+            return owner != ignore && owner != -3 &&
+                   ((inBox(a) && inRing(ring, a)) || (inBox(b) && inRing(ring, b)));
+        }))
+        return "another constraint lies inside it";
+    for (const auto &other : rings)
+        if (inRing(ring, other.front()) || inRing(other, ring.front()))
+            return "it overlaps another strip";
+    return {};
+}
 struct PlacedStrips {
     JobRequest request; // The caller's, strip runs replaced by their plain ends.
     std::vector<plan::PatchDecision> decisions;
@@ -476,37 +514,8 @@ PlacedStrips placeConduitStrips(const JobRequest &r,
     for (auto q : nodes)
         polyGrid.add(q, q, -1);
     DomainIndex domain(r.points, r.paths, work);
-    auto misfit = [&](const std::vector<Point2> &ring, int ignore) -> std::string {
-        for (auto q : ring)
-            if (!domain.contains(q))
-                return "it reaches the edge of the meshing domain or a hole (keep it inside, a "
-                       "minimum cell size away)";
-        for (std::size_t k = 0; k < ring.size(); ++k)
-            if (checker.near(ring[k], ring[(k + 1) % ring.size()], hMin, ignore))
-                return "it crosses or crowds another constraint or strip (keep a minimum cell "
-                       "size apart)";
-        double x0 = ring[0].x(), y0 = ring[0].y(), x1 = x0, y1 = y0;
-        for (auto q : ring) {
-            x0 = std::min(x0, q.x());
-            x1 = std::max(x1, q.x());
-            y0 = std::min(y0, q.y());
-            y1 = std::max(y1, q.y());
-        }
-        auto inBox = [&](Point2 q) {
-            return q.x() >= x0 && q.x() <= x1 && q.y() >= y0 && q.y() <= y1;
-        };
-        for (auto q : nodes)
-            if (inBox(q) && inRing(ring, q))
-                return "a node lies inside it";
-        if (checker.any(x0, y0, x1, y1, [&](Point2 a, Point2 b, int owner) {
-                return owner != ignore && owner != -3 &&
-                       ((inBox(a) && inRing(ring, a)) || (inBox(b) && inRing(ring, b)));
-            }))
-            return "another constraint lies inside it";
-        for (const auto &other : rings)
-            if (inRing(ring, other.front()) || inRing(other, ring.front()))
-                return "it overlaps another strip";
-        return {};
+    auto misfit = [&](const std::vector<Point2> &ring, int ignore) {
+        return stripMisfit(ring, ignore, domain, checker, nodes, rings, hMin);
     };
     PlacedStrips out;
     out.request = r;
@@ -1015,18 +1024,583 @@ std::vector<TerrainPiece> prepareTerrainLines(const JobRequest &r,
         *keptLines = std::size_t(std::count(kept.begin(), kept.end(), 1));
     return out;
 }
+// ── Streets and ditches: the desktop generator's facing break-line pairs (breaklinestrips.cpp
+// findFacingPairs, and meshgenerator.cpp 2741-2848) ──
+// Qt's QRectF(a, b).normalized() sides, with its arithmetic.
+struct FacingBox {
+    double left, top, right, bottom;
+};
+FacingBox facingBox(Point2 a, Point2 b)
+{
+    double x = a.x(), y = a.y(), w = b.x() - a.x(), h = b.y() - a.y();
+    if (w < 0) {
+        x += w;
+        w = -w;
+    }
+    if (h < 0) {
+        y += h;
+        h = -h;
+    }
+    return {x, y, x + w, y + h};
+}
+// breaklinestrips.cpp SegIndex: each segment filed under every cell its box meets; visit() calls f
+// once per segment filed in the cells over a box, rows then columns, a cell in filing order.
+class FacingIndex
+{
+    double cell;
+    std::unordered_map<std::uint64_t, std::vector<int>> cells;
+    std::vector<std::uint32_t> stamp;
+    std::uint32_t tick = 0;
+    std::int64_t at(double v) const { return std::int64_t(std::floor(v / cell)); }
+    static std::uint64_t key(std::int64_t i, std::int64_t j)
+    {
+        return (std::uint64_t(std::uint32_t(i)) << 32) | std::uint32_t(j);
+    }
+
+public:
+    FacingIndex(const std::vector<std::pair<Point2, Point2>> &segments, double c)
+        : cell(c > 0 ? c : 1), stamp(segments.size(), 0)
+    {
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            const auto b = facingBox(segments[i].first, segments[i].second);
+            for (auto y = at(b.top); y <= at(b.bottom); ++y)
+                for (auto x = at(b.left); x <= at(b.right); ++x)
+                    cells[key(x, y)].push_back(int(i));
+        }
+    }
+    template <class F> void visit(const FacingBox &b, F &&f)
+    {
+        ++tick;
+        for (auto y = at(b.top); y <= at(b.bottom); ++y)
+            for (auto x = at(b.left); x <= at(b.right); ++x) {
+                const auto it = cells.find(key(x, y));
+                if (it == cells.end())
+                    continue;
+                for (int i : it->second) {
+                    if (stamp[i] == tick)
+                        continue;
+                    stamp[i] = tick;
+                    f(i);
+                }
+            }
+    }
+};
+// Qt's QPointF ==: each coordinate equal to 12 significant digits (to 1e-12 next to zero).
+bool fuzzySame(Point2 a, Point2 b)
+{
+    auto same = [](double p, double q) {
+        return p == 0 || q == 0 ? std::abs(p - q) <= 1e-12
+                                : std::abs(p - q) * 1e12 <= std::min(std::abs(p), std::abs(q));
+    };
+    return same(a.x(), b.x()) && same(a.y(), b.y());
+}
+struct FacingPair {
+    int lineA = -1, lineB = -1;       // Indexes of the two lines.
+    std::vector<Point2> bankA, bankB; // The facing portions, each in its own line's direction.
+    double width = 0;                 // Median separation.
+};
+// findFacingPairs with the generator's options (20 degrees, a quarter width change per station,
+// four stations, a quarter separation trimmed off each end). From stations every `station` along
+// each line a ray is cast both ways along the normal; the first thing it meets within maxWidth
+// must be another line, within 20 degrees of parallel and at least minWidth away (an obstacle or
+// the line itself blocks it). Consecutive stations meeting the same line at a steady separation,
+// moving one way along it, form a run; a run at least three separations long keeps, after its
+// ends are trimmed, four stations, and is lower between the lines than outside both (summed
+// elevations over the stations, at least half of them sampled) is a candidate. Candidates come
+// out longest first and never share a portion of a line.
+std::vector<FacingPair> findFacingPairs(const std::vector<std::vector<Point2>> &lines,
+                                        const std::vector<std::pair<Point2, Point2>> &obstacles,
+                                        double minWidth, double maxWidth, double station,
+                                        const std::function<double(double, double)> &elevationAt,
+                                        Work &work)
+{
+    constexpr double maxAngleDeg = 20, widthChange = .25, endTrimFraction = .25;
+    constexpr int minStations = 4;
+    std::vector<FacingPair> out;
+    if (!(minWidth > 0) || !(maxWidth > minWidth) || !(station > 0))
+        return out;
+    struct Seg {
+        Point2 a, b;
+        int line = -1;  // -1 for an obstacle.
+        int index = -1; // Segment index within its line.
+        double s0 = 0;  // Arc length at a along the line.
+        double len = 0;
+    };
+    auto norm = [](Point2 u) { return std::hypot(u.x(), u.y()); };
+    auto cross = [](Point2 u, Point2 v) { return u.x() * v.y() - u.y() * v.x(); };
+    std::vector<Seg> segs;
+    std::vector<double> lineLen(lines.size(), 0.);
+    // The segments of line i are [firstSeg[i], firstSeg[i + 1]).
+    std::vector<std::size_t> firstSeg(lines.size() + 1, 0);
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        firstSeg[i] = segs.size();
+        double arc = 0;
+        for (std::size_t k = 0; k + 1 < lines[i].size(); ++k) {
+            Seg s;
+            s.a = lines[i][k];
+            s.b = lines[i][k + 1];
+            s.line = int(i);
+            s.index = int(k);
+            s.s0 = arc;
+            s.len = norm(s.b - s.a);
+            arc += s.len;
+            if (s.len > 0)
+                segs.push_back(s);
+        }
+        lineLen[i] = arc;
+    }
+    firstSeg[lines.size()] = segs.size();
+    for (const auto &o : obstacles) {
+        Seg s;
+        s.a = o.first;
+        s.b = o.second;
+        s.len = norm(s.b - s.a);
+        segs.push_back(s);
+    }
+    std::vector<std::pair<Point2, Point2>> ends;
+    for (const auto &s : segs)
+        ends.push_back({s.a, s.b});
+    FacingIndex index(ends, .5 * maxWidth);
+    const double sinMax = std::sin(maxAngleDeg * 3.141592653589793 / 180);
+    struct Station {
+        Point2 p, t;
+        double s = 0;
+        std::size_t seg = 0;
+    };
+    struct Hit {
+        bool ok = false;
+        int line = -1;
+        double dist = 0, sB = 0;
+        Point2 q;
+    };
+    auto cast = [&](const Station &st, Point2 dir, int self) {
+        Hit hit;
+        const Point2 end = st.p + dir * maxWidth;
+        double best = std::numeric_limits<double>::infinity(), bestU = 0;
+        int bestSeg = -1;
+        index.visit(facingBox(st.p, end), [&](int i) {
+            work.tick();
+            const Seg &S = segs[i];
+            if (S.line == self && std::abs(S.index - segs[st.seg].index) <= 1)
+                return;
+            const Point2 e = S.b - S.a;
+            const double den = cross(dir, e);
+            if (std::abs(den) < 1e-12 * S.len)
+                return;
+            const double t = cross(S.a - st.p, e) / den;
+            const double u = cross(S.a - st.p, dir) / den;
+            if (t > 1e-9 * maxWidth && t <= maxWidth && u >= 0 && u <= 1 && t < best) {
+                best = t;
+                bestSeg = i;
+                bestU = u;
+            }
+        });
+        if (bestSeg < 0)
+            return hit;
+        const Seg &S = segs[bestSeg];
+        if (S.line < 0 || S.line == self || best < minWidth)
+            return hit;
+        const Point2 tb = (S.b - S.a) / S.len;
+        if (std::abs(cross(st.t, tb)) > sinMax)
+            return hit;
+        hit.ok = true;
+        hit.line = S.line;
+        hit.dist = best;
+        hit.sB = S.s0 + bestU * S.len;
+        hit.q = st.p + dir * best;
+        return hit;
+    };
+    struct Candidate {
+        int a = -1, b = -1;
+        double sA0 = 0, sA1 = 0, sB0 = 0, sB1 = 0, width = 0;
+    };
+    std::vector<Candidate> cands;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        work.check();
+        const double L = lineLen[i];
+        if (L < minStations * station)
+            continue;
+        // Stations at the center of each step along the line.
+        std::vector<Station> st;
+        std::size_t seg = firstSeg[i];
+        const std::size_t segEnd = firstSeg[i + 1];
+        if (seg >= segEnd)
+            continue;
+        double segStart = 0;
+        for (double s = .5 * station; s < L; s += station) {
+            while (seg + 1 < segEnd && segStart + segs[seg].len < s) {
+                segStart += segs[seg].len;
+                ++seg;
+            }
+            const Seg &S = segs[seg];
+            Station x;
+            x.s = s;
+            x.seg = seg;
+            x.t = (S.b - S.a) / S.len;
+            x.p = S.a + x.t * std::clamp(s - segStart, 0., S.len);
+            st.push_back(x);
+        }
+        for (int side : {1, -1}) {
+            std::vector<Hit> hits(st.size());
+            for (std::size_t k = 0; k < st.size(); ++k)
+                hits[k] = cast(st[k], Point2(-st[k].t.y(), st[k].t.x()) * double(side), int(i));
+            int k = 0;
+            const int count = int(st.size());
+            while (k < count) {
+                if (!hits[k].ok) {
+                    ++k;
+                    continue;
+                }
+                int e = k + 1;
+                int dirB = 0;
+                while (e < count && hits[e].ok && hits[e].line == hits[k].line &&
+                       std::abs(hits[e].dist - hits[e - 1].dist) <=
+                           widthChange * hits[e - 1].dist) {
+                    const double dsB = hits[e].sB - hits[e - 1].sB;
+                    const int d = dsB > 0 ? 1 : (dsB < 0 ? -1 : 0);
+                    if (std::abs(dsB) > 3 * station || (dirB != 0 && d != 0 && d != dirB))
+                        break;
+                    if (d != 0)
+                        dirB = d;
+                    ++e;
+                }
+                const int runEnd = e;
+                std::vector<double> w;
+                for (int m = k; m < e; ++m)
+                    w.push_back(hits[m].dist);
+                std::sort(w.begin(), w.end());
+                const double width = w[w.size() / 2];
+                bool keep = (st[e - 1].s - st[k].s) >= 3 * width;
+                // Give up the run's ends (intersections).
+                const int trim = int(std::ceil(endTrimFraction * width / station));
+                const int k0 = k;
+                k += trim;
+                e -= trim;
+                const int n = e - k;
+                keep = keep && n >= minStations;
+                if (keep) {
+                    double zMid = 0, zA = 0, zB = 0;
+                    int valid = 0;
+                    for (int m = k; m < e; ++m) {
+                        const Point2 dir = Point2(-st[m].t.y(), st[m].t.x()) * double(side);
+                        const double off = std::min(.5 * hits[m].dist, 2 * station);
+                        const Point2 mid = st[m].p + dir * (.5 * hits[m].dist);
+                        const Point2 outA = st[m].p - dir * off, outB = hits[m].q + dir * off;
+                        const double a = elevationAt(mid.x(), mid.y());
+                        const double b = elevationAt(outA.x(), outA.y());
+                        const double c = elevationAt(outB.x(), outB.y());
+                        if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c))
+                            continue;
+                        zMid += a;
+                        zA += b;
+                        zB += c;
+                        ++valid;
+                    }
+                    keep = 2 * valid >= n && zMid < zA && zMid < zB;
+                }
+                if (keep) {
+                    Candidate c;
+                    c.a = int(i);
+                    c.b = hits[k].line;
+                    c.sA0 = st[k].s;
+                    c.sA1 = st[e - 1].s;
+                    c.sB0 = std::min(hits[k].sB, hits[e - 1].sB);
+                    c.sB1 = std::max(hits[k].sB, hits[e - 1].sB);
+                    c.width = width;
+                    cands.push_back(c);
+                }
+                k = std::max(runEnd, k0 + 1);
+            }
+        }
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const Candidate &x, const Candidate &y) {
+        return (x.sA1 - x.sA0) > (y.sA1 - y.sA0);
+    });
+    // breaklinestrips.cpp subPolyline: the portion between arc lengths s0 < s1, both ends
+    // interpolated, a point equal (as Qt compares) to the last one skipped.
+    auto portion = [&](const std::vector<Point2> &pts, double s0, double s1) {
+        std::vector<Point2> piece;
+        double arc = 0;
+        for (std::size_t k = 0; k + 1 < pts.size(); ++k) {
+            const double len = norm(pts[k + 1] - pts[k]);
+            const double e0 = arc, e1 = arc + len;
+            arc = e1;
+            if (!(len > 0) || e1 < s0)
+                continue;
+            if (e0 > s1)
+                break;
+            if (piece.empty())
+                piece.push_back(pts[k] + (pts[k + 1] - pts[k]) * (std::max(0., s0 - e0) / len));
+            if (e1 < s1) {
+                if (!fuzzySame(piece.back(), pts[k + 1]))
+                    piece.push_back(pts[k + 1]);
+            } else {
+                const Point2 q = pts[k] + (pts[k + 1] - pts[k]) * ((s1 - e0) / len);
+                if (!fuzzySame(piece.back(), q))
+                    piece.push_back(q);
+                break;
+            }
+        }
+        return piece;
+    };
+    std::vector<std::vector<std::pair<double, double>>> used(lines.size());
+    auto overlaps = [](const std::vector<std::pair<double, double>> &intervals, double s0,
+                       double s1) {
+        for (const auto &u : intervals)
+            if (s0 < u.second && u.first < s1)
+                return true;
+        return false;
+    };
+    for (const auto &c : cands) {
+        if (overlaps(used[c.a], c.sA0, c.sA1) || overlaps(used[c.b], c.sB0, c.sB1))
+            continue;
+        FacingPair fp;
+        fp.lineA = c.a;
+        fp.lineB = c.b;
+        fp.bankA = portion(lines[c.a], c.sA0, c.sA1);
+        fp.bankB = portion(lines[c.b], c.sB0, c.sB1);
+        fp.width = c.width;
+        if (fp.bankA.size() < 2 || fp.bankB.size() < 2)
+            continue;
+        used[c.a].push_back({c.sA0, c.sA1});
+        used[c.b].push_back({c.sB0, c.sB1});
+        out.push_back(std::move(fp));
+    }
+    return out;
+}
+// The desktop's patchKey: a patch's identity across attempts, its outline centroid quantized to
+// a millionth of the floor size.
+using PatchKey = std::pair<std::int64_t, std::int64_t>;
+PatchKey patchKey(const std::vector<Point2> &outline, double hMin)
+{
+    double cx = 0, cy = 0;
+    for (auto q : outline) {
+        cx += q.x();
+        cy += q.y();
+    }
+    const double n = double(std::max<std::size_t>(1, outline.size())),
+                 quantum = std::max(1e-9, 1e-6 * std::max(hMin, 1e-6));
+    return {std::llround(cx / n / quantum), std::llround(cy / n / quantum)};
+}
+// The desktop's streets and ditches (meshgenerator.cpp 2741-2848): facing pairs among the kept
+// terrain pieces become bank-pair quad strips, longest first. The obstacles are r's constraints,
+// region rings left as triangles, every patch ring and a cross 2 hMin wide at each node. A strip
+// has at least two rows; its cells are no longer than the size at its middle, its banks' and caps'
+// sizes and their clearance from the caller's constraints (strip lines whole, region and fixed
+// patch rings, nodes) and the other pieces. One that does not fit as a conduit strip would not
+// (stripMisfit, a leaked ring, the patch limits) is dropped. Placed strips are appended to
+// `planned` as patches of region -2; `decisions` gets one record per pair. Returns the number
+// placed.
+std::size_t placeBankPairs(const JobRequest &r, const JobRequest &caller,
+                           const std::vector<TerrainPiece> &pieces,
+                           const std::vector<Point2> &nodes, double hMin,
+                           const std::function<double(const Box2 &)> &maximumSize,
+                           const std::function<double(double, double)> &elevation,
+                           const plan::PatchLimits &limits, const std::set<PatchKey> *leaked,
+                           PreparedPatches &planned, std::vector<plan::PatchDecision> &decisions,
+                           Work &work)
+{
+    const auto &o = r.options;
+    constexpr int kNone = std::numeric_limits<int>::min();
+    auto hClamped = [&](Point2 q) {
+        const double bound = maximumSize({q, q}), h = bound > 0 ? bound / o.stripSizeScale : 0.;
+        return h > 0 ? std::max(h, hMin) : h;
+    };
+    std::vector<std::vector<Point2>> lines;
+    for (const auto &piece : pieces) {
+        lines.push_back(piece.points);
+        if (piece.closed)
+            lines.back().push_back(piece.points.front());
+    }
+    std::vector<std::pair<Point2, Point2>> obstacles;
+    auto addObstacle = [&](const std::vector<Point2> &line, bool closed) {
+        const std::size_t n = line.size(), edges = closed ? n : n - 1;
+        for (std::size_t k = 0; k < edges; ++k)
+            obstacles.push_back({line[k], line[(k + 1) % n]});
+    };
+    for (const auto &path : r.paths) {
+        std::vector<Point2> line;
+        for (auto v : path.vertices)
+            line.push_back(r.points[v]);
+        addObstacle(line, closedPath(path));
+    }
+    std::set<int> meshed(planned.regions.begin(), planned.regions.end());
+    for (const auto &path : planned.extraPaths)
+        if (!meshed.count(int(-path.id - 1))) {
+            std::vector<Point2> ring;
+            for (auto v : path.vertices)
+                ring.push_back(planned.points[v]);
+            addObstacle(ring, true);
+        }
+    std::vector<std::vector<Point2>> rings;
+    for (const auto &patch : planned.patches) {
+        const auto outline = plan::orderedPatchBoundary(patch);
+        rings.emplace_back(outline.begin(), outline.end());
+        addObstacle(rings.back(), true);
+    }
+    // A node (a manhole in the street) splits the strip around it rather than keeping the whole
+    // street out: a small cross at each node blocks the rays that pass it.
+    for (auto q : nodes) {
+        obstacles.push_back({q - Point2(hMin, 0), q + Point2(hMin, 0)});
+        obstacles.push_back({q - Point2(0, hMin), q + Point2(0, hMin)});
+    }
+    const double minWidth = 2 * hMin,
+                 hUniform = o.maximumSize > 0 ? o.maximumSize / o.stripSizeScale : 0,
+                 maxWidth = hUniform > 0 ? std::max(10 * hUniform, 4 * minWidth) : 40 * hMin;
+    const auto pairs = findFacingPairs(lines, obstacles, minWidth, maxWidth, hMin, elevation, work);
+    if (pairs.empty())
+        return 0;
+    const double cell = std::max(4 * hMin, 1e-9);
+    Bins features(cell), others(cell), checker(cell);
+    auto addPath = [&](const std::vector<Point2> &line, bool closed, int owner) {
+        for (std::size_t k = 0; k + 1 < line.size() + (closed ? 1 : 0); ++k) {
+            features.add(line[k], line[(k + 1) % line.size()], 0);
+            checker.add(line[k], line[(k + 1) % line.size()], owner);
+        }
+    };
+    for (const auto &path : caller.paths) {
+        std::vector<Point2> line;
+        for (auto v : path.vertices)
+            line.push_back(caller.points[v]);
+        addPath(line, closedPath(path), 0);
+    }
+    for (const auto &region : caller.quadRegions)
+        if (!region.isBackground && !region.automaticCandidate && region.ring.size() >= 3)
+            addPath({region.ring.begin(), region.ring.end()}, true, 0);
+    for (const auto &patch : caller.fixedPatches) {
+        const auto outline = plan::orderedPatchBoundary(patch);
+        addPath({outline.begin(), outline.end()}, true, 0);
+    }
+    for (auto q : nodes)
+        features.add(q, q, -1);
+    for (const auto &ring : rings)
+        for (std::size_t k = 0; k < ring.size(); ++k)
+            checker.add(ring[k], ring[(k + 1) % ring.size()], -3);
+    for (std::size_t i = 0; i < lines.size(); ++i)
+        for (std::size_t k = 0; k + 1 < lines[i].size(); ++k)
+            others.add(lines[i][k], lines[i][k + 1], int(i));
+    DomainIndex domain(r.points, r.paths, work);
+    // The smallest size along an open path (quarter steps and its end), hMin where none applies.
+    auto minSizeOn = [&](const std::vector<Point2> &path) {
+        double h = std::numeric_limits<double>::infinity();
+        for (std::size_t k = 0; k + 1 < path.size(); ++k)
+            for (int f = 0; f < 4; ++f) {
+                const double hq = hClamped(path[k] + (path[k + 1] - path[k]) * (f / 4.));
+                if (hq > 0)
+                    h = std::min(h, hq);
+            }
+        const double hEnd = path.empty() ? 0. : hClamped(path.back());
+        if (hEnd > 0)
+            h = std::min(h, hEnd);
+        return std::isfinite(h) ? h : hMin;
+    };
+    // The distance from a path to the nearest feature or other piece (not a or b), searched to rr.
+    auto clearance = [&](const std::vector<Point2> &path, double rr, int a, int b) {
+        double d2 = rr * rr;
+        for (std::size_t k = 0; k + 1 < path.size(); ++k)
+            for (int f = 0; f <= 4; ++f) {
+                const Point2 q = path[k] + (path[k + 1] - path[k]) * (f / 4.);
+                d2 = std::min(d2, features.nearest2(q, rr, kNone));
+                others.any(q.x() - rr, q.y() - rr, q.x() + rr, q.y() + rr,
+                           [&](Point2 c, Point2 d, int owner) {
+                               if (owner != a && owner != b)
+                                   d2 = std::min(d2, distance2(q, c, d));
+                               return false;
+                           });
+            }
+        return std::sqrt(d2);
+    };
+    std::size_t placed = 0;
+    for (const auto &fp : pairs) {
+        work.check();
+        const Point2 mid = .5 * (fp.bankA[fp.bankA.size() / 2] + fp.bankB[fp.bankB.size() / 2]);
+        const double requested = hClamped(mid),
+                     hMid = requested > 0 ? requested : std::max(hMin, fp.width);
+        double hBank = std::max(std::min(minSizeOn(fp.bankA), minSizeOn(fp.bankB)), 1e-12);
+        hBank = std::min(hBank,
+                         std::max(hMin, std::min(clearance(fp.bankA, hBank, fp.lineA, fp.lineB),
+                                                 clearance(fp.bankB, hBank, fp.lineA, fp.lineB))));
+        // The end caps run across the street: their pieces must fit the size there too (either
+        // pairing of the bank ends).
+        double hEnds = std::numeric_limits<double>::infinity();
+        for (const auto &cap : {std::vector<Point2>{fp.bankA.front(), fp.bankB.front()},
+                                std::vector<Point2>{fp.bankA.back(), fp.bankB.back()},
+                                std::vector<Point2>{fp.bankA.front(), fp.bankB.back()},
+                                std::vector<Point2>{fp.bankA.back(), fp.bankB.front()}}) {
+            const double hc = minSizeOn(cap);
+            hEnds = std::min({hEnds, hc, std::max(hMin, clearance(cap, hc, fp.lineA, fp.lineB))});
+        }
+        hEnds = std::max(hEnds, 1e-12);
+        plan::BankPairPatch bp;
+        bp.bankA = plan::Vector<Point2>(fp.bankA);
+        bp.bankB = plan::Vector<Point2>(fp.bankB);
+        // At least two rows, so the street's cross-fall shows; cells no more than twice as long
+        // as wide either way.
+        bp.across = std::max(2, int(std::lround(fp.width / hMid)));
+        bp.across = std::max({bp.across, int(std::ceil(fp.width / hEnds)),
+                              int(std::ceil(fp.width / (2 * hBank)))});
+        bp.along = std::min(hBank, 2 * fp.width / bp.across);
+        plan::Text error;
+        auto pm = plan::makeBankPairPatch(bp, &error);
+        plan::Polygon ring;
+        if (error.empty())
+            ring = plan::orderedPatchBoundary(pm, &error);
+        std::string err = error;
+        const std::vector<Point2> outline(ring.begin(), ring.end());
+        if (err.empty())
+            err = stripMisfit(outline, kNone, domain, checker, nodes, rings, hMin);
+        if (err.empty() && leaked && leaked->count(patchKey(outline, hMin)))
+            err = "ring not watertight";
+        if (err.empty())
+            err = plan::validate(pm);
+        if (err.empty()) {
+            const auto assessment = plan::assessPlannedPatch(pm, limits);
+            if (!assessment.ok)
+                err = assessment.reason;
+        }
+        plan::PatchDecision d;
+        d.source = "terrain bank pair";
+        d.region = -1;
+        d.cells = err.empty() ? pm.quads.size() : 0;
+        d.reason = err.empty() ? "Preferred bank pair accepted." : err;
+        d.disposition = err.empty() ? plan::PatchDisposition::Accepted : plan::PatchDisposition::Triangles;
+        decisions.push_back(d);
+        if (!err.empty())
+            continue;
+        for (std::size_t k = 0; k < outline.size(); ++k)
+            checker.add(outline[k], outline[(k + 1) % outline.size()], -3);
+        rings.push_back(outline);
+        // As preparePatches: the boundary stations become working points.
+        std::vector<int> sources(pm.xy.size(), -1);
+        for (auto edge : pm.boundarySegments)
+            for (int v : {edge.first, edge.second})
+                if (sources[v] < 0) {
+                    sources[v] = int(planned.points.size());
+                    planned.points.push_back(pm.xy[v]);
+                }
+        planned.cells += pm.quads.size();
+        planned.boundarySources.push_back(std::move(sources));
+        planned.patches.push_back(std::move(pm));
+        planned.regions.push_back(-2);
+        ++placed;
+    }
+    return placed;
+}
 // The caller's floor size and nodes, shared by the conduit strips and the terrain lines and kept
-// for the expanded strip request.
+// for the expanded strip request, with the caller's request (its strip lines whole), which sizes
+// the bank-pair strips.
 struct FloorSize {
     double h = 0;
     std::vector<Point2> nodes;
+    const JobRequest *caller = nullptr;
 };
 }
 
 static JobResult runAttempt(const JobRequest &request, const Providers &supplied,
                             EventChannel *events, int attempt, int *retryRegion,
                             std::string *retryReason, int *leakedPatch = nullptr,
-                            const FloorSize *inherited = nullptr)
+                            const FloorSize *inherited = nullptr,
+                            std::set<PatchKey> *leakedPairs = nullptr)
 {
     using namespace native_detail;
     Providers providers = supplied;
@@ -1241,6 +1815,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         if (!callerFloor && (!request.stripWidths.empty() || !request.terrainLines.empty())) {
             own.nodes = nodesOf(request);
             own.h = floorSize(request, own.nodes, maximumSize);
+            own.caller = &request;
             callerFloor = &own;
         }
         if (!request.stripWidths.empty()) {
@@ -1256,7 +1831,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 placed.request.sizeField.reset();
                 int leak = -1;
                 auto inner = runAttempt(placed.request, providers, events, attempt, retryRegion,
-                                        retryReason, &leak, callerFloor);
+                                        retryReason, &leak, callerFloor, leakedPairs);
                 if (inner.report.code == "patch_interface" && leak >= int(placed.firstPatch) &&
                     pass < 63) {
                     leaked.insert(placed.runOfPatch[leak - placed.firstPatch]);
@@ -1326,8 +1901,32 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         std::vector<Path> terrainPaths;
         if (!request.terrainLines.empty()) {
             std::size_t keptLines = 0;
-            const auto pieces = prepareTerrainLines(request, planned.patches, callerFloor->nodes,
-                                                    callerFloor->h, true, work, &keptLines);
+            auto pieces = prepareTerrainLines(request, planned.patches, callerFloor->nodes,
+                                              callerFloor->h, true, work, &keptLines);
+            // Streets and ditches, as the desktop's: facing pieces with lower ground between
+            // them become bank-pair strips after every other patch, and the lines are prepared
+            // again so what remains of them keeps clear of the strips.
+            if (o.quadsBetweenBreaklines && o.cells == CellPlan::AutomaticMixed &&
+                providers.elevation && !pieces.empty()) {
+                std::vector<plan::PatchDecision> decisions;
+                const auto placed = placeBankPairs(
+                    request, *callerFloor->caller, pieces, callerFloor->nodes, callerFloor->h,
+                    maximumSize, providers.elevation,
+                    patchLimits(request, providers, maximumSize, tolerance), leakedPairs, planned,
+                    decisions, work);
+                report.breaklineStrips = placed;
+                report.breaklineStripsDropped = decisions.size() - placed;
+                report.plannedPatches = planned.patches.size();
+                for (auto &d : decisions)
+                    if (report.planning.size() < 256)
+                        report.planning.push_back(std::move(d));
+                if (planned.cells > limits.maxCells || planned.points.size() > limits.maxVertices)
+                    fail("planning_limit", "Planned patch/source counts exceed the job limit.",
+                         RunStatus::ResourceLimit);
+                if (placed)
+                    pieces = prepareTerrainLines(request, planned.patches, callerFloor->nodes,
+                                                 callerFloor->h, true, work, &keptLines);
+            }
             report.terrainLines = request.terrainLines.size();
             report.terrainLinesKept = pieces.size();
             report.terrainLinesDropped = request.terrainLines.size() - keptLines;
@@ -1975,7 +2574,16 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             const bool conforming = end - at == 2 || (end - at == 1 && outlineKeys.count(key));
             if (!conforming) {
                 const int region = planned.regions[patchBoundaryOwners[k]];
-                if (region < 0 && leakedPatch)
+                // A bank pair whose ring leaked: the attempt again without it (at most 64), as
+                // the desktop.
+                if (region == -2 && leakedPairs && leakedPairs->size() < 64) {
+                    const auto ring =
+                        plan::orderedPatchBoundary(planned.patches[patchBoundaryOwners[k]]);
+                    leakedPairs->insert(patchKey({ring.begin(), ring.end()}, callerFloor->h));
+                    throw Retry{-2,
+                                "A bank pair's ring is not watertight; meshing again without it."};
+                }
+                if (region == -1 && leakedPatch)
                     *leakedPatch = patchBoundaryOwners[k];
                 if (region < 0 || attempt >= 3)
                     fail(
@@ -2231,7 +2839,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         result.inputVertexToOutput.clear();
     }
     report.seconds = seconds(start);
-    if (events && *retryRegion < 0) {
+    if (events && *retryRegion == -1) {
         Event event;
         event.kind = EventKind::Completed;
         event.stage = "complete";
@@ -2250,16 +2858,33 @@ JobResult runJob(const JobRequest &original, const Providers &providers, EventCh
     const JobRequest *request = &original;
     std::optional<JobRequest> repaired;
     std::vector<plan::PatchDecision> history;
+    std::set<PatchKey> leakedPairs;
+    auto diagnostic = [&](const std::string &reason) {
+        if (events) {
+            Event event;
+            event.kind = EventKind::Diagnostic;
+            event.stage = "patch_retry";
+            event.message = reason;
+            events->publish(std::move(event));
+        }
+    };
     for (int attempt = 0; attempt <= 3; ++attempt) {
         int region = -1;
         std::string reason;
-        auto result = runAttempt(*request, providers, events, attempt, &region, &reason);
+        auto result = runAttempt(*request, providers, events, attempt, &region, &reason, nullptr,
+                                 nullptr, &leakedPairs);
         result.report.planningRetries = attempt;
-        if (region < 0) {
+        if (region == -1) {
             for (auto &d : history)
                 if (result.report.planning.size() < 256)
                     result.report.planning.push_back(std::move(d));
             return result;
+        }
+        if (region == -2) {
+            // A bank pair's ring leaked (runAttempt recorded it): the same attempt without it.
+            diagnostic(reason);
+            --attempt;
+            continue;
         }
         if (!repaired)
             repaired = original;
@@ -2290,13 +2915,7 @@ JobResult runJob(const JobRequest &original, const Providers &providers, EventCh
         }
         history.push_back(decision);
         request = &*repaired;
-        if (events) {
-            Event event;
-            event.kind = EventKind::Diagnostic;
-            event.stage = "patch_retry";
-            event.message = reason;
-            events->publish(std::move(event));
-        }
+        diagnostic(reason);
     }
     JobResult result;
     result.report.status = RunStatus::Infeasible;
