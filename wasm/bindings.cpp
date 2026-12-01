@@ -197,6 +197,33 @@ val generate(val input)
         request.metadata.crs = stringOption(m, "crs");
         request.metadata.description = stringOption(m, "description");
     }
+    if (has(input, "sizeField")) {
+        // Graded size field built from the request's lines, region rings and marked points (the job
+        // forces footprint bounds); terrain terms are not marshalled.
+        const val f = input["sizeField"];
+        meshkit::plan::SizeFieldOptions s;
+        s.nearSize = finiteOption(f, "nearSize", 0);
+        s.gradation = finiteOption(f, "gradation", s.gradation);
+        s.areaFloor = finiteOption(f, "areaFloor", 0);
+        s.maxSize = finiteOption(f, "maxSize", 0);
+        if (has(f, "maxGridCells"))
+            s.maxGridCells = static_cast<std::int64_t>(integer(f["maxGridCells"], 1, 16000000, "sizeField maxGridCells"));
+        if (has(f, "regions")) {
+            const val regions = f["regions"];
+            const auto n = boundedUnsigned(regions["length"], 100000);
+            for (unsigned i = 0; i < n; ++i) {
+                meshkit::plan::SizeFieldOptions::Region region;
+                const val ring = regions[i]["ring"];
+                const auto m = boundedUnsigned(ring["length"], 400000);
+                if (m % 2 || m < 6) throw std::invalid_argument("A size-field region ring needs three or more XY pairs");
+                for (unsigned j = 0; j < m; j += 2)
+                    region.ring.push_back({ring[j].as<double>(), ring[j + 1].as<double>()});
+                region.h = finiteOption(regions[i], "h", 0);
+                s.regions.push_back(std::move(region));
+            }
+        }
+        request.sizeField = std::move(s);
+    }
     request.options.maximumSize = input["maximumSize"].as<double>();
     applyOptions(request.options, input["options"]);
     const val limits = input["limits"];

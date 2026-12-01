@@ -35,6 +35,30 @@ test("raster elevations, excluded hole and constrained breakline survive WASM", 
   assert.equal(invalid.ok,false);
 });
 
+test("a size field refines near a line and inside a region cap, and an invalid one is refused", async () => {
+  const mesh = await create();
+  const square = {points: [0,0, 100,0, 100,100, 0,100, 50,10, 50,90], paths: [{kind:0,vertices:[0,1,2,3]}, {kind:2,marker:5,vertices:[4,5]}], maximumSize: 20};
+  const shortest = (r, near) => {
+    let best = Infinity;
+    for (let i = 0; i < r.triangles.length; i += 3)
+      for (let k = 0; k < 3; k++) {
+        const a = r.triangles[i + k] * 3, b = r.triangles[i + (k + 1) % 3] * 3, p = r.xyz;
+        if (near(p[a], p[a+1]) && near(p[b], p[b+1])) best = Math.min(best, Math.hypot(p[b]-p[a], p[b+1]-p[a+1]));
+      }
+    return best;
+  };
+  const plain = mesh.runJob(square);
+  const graded = mesh.runJob({...square, sizeField: {nearSize: 2, gradation: 0.25}});
+  assert.ok(plain.ok && graded.ok, graded.message);
+  assert.ok(graded.triangles.length > 2 * plain.triangles.length, plain.triangles.length + " vs " + graded.triangles.length);
+  const onLine = (x, y) => Math.abs(x - 50) < 1e-9 && y > 20 && y < 80;
+  assert.ok(shortest(graded, onLine) < 4 && shortest(plain, onLine) > 4, shortest(graded, onLine) + " vs " + shortest(plain, onLine));
+  const capped = mesh.runJob({...square, paths: [square.paths[0]], points: square.points.slice(0, 8), sizeField: {nearSize: 20, regions: [{ring: [0,0, 30,0, 30,30, 0,30], h: 3}]}});
+  assert.ok(capped.ok, capped.message);
+  assert.ok(shortest(capped, (x, y) => x > 2 && x < 28 && y > 2 && y < 28) < 5);
+  assert.equal(mesh.runJob({...square, sizeField: {nearSize: 0}}).ok, false);
+});
+
 test("ids, markers, labels, regions, metadata and the report cross the bridge", async () => {
   const mesh = await create();
   const result = mesh.runJob({

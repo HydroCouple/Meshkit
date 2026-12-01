@@ -18,6 +18,13 @@ export interface MeshRequest {
   /** Seeds giving a region id to every cell of the constrained component around the seed point. */
   regions?: {x: number; y: number; region: number}[];
   metadata?: {horizontalMetresPerUnit?: number; verticalMetresPerUnit?: number; crs?: string; description?: string};
+  /**
+   * Graded size field from the request's lines, region rings and marked points: `nearSize` (> 0) at a feature,
+   * growing by `gradation` per unit distance up to `maxSize` (0 unbounded); `areaFloor` (squared units) floors
+   * the refinement; `regions` cap the size inside a ring (flat XY, three or more pairs). The smaller of the field
+   * and `maximumSize` applies. Terrain terms are not available through the bridge.
+   */
+  sizeField?: {nearSize: number; gradation?: number; areaFloor?: number; maxSize?: number; maxGridCells?: number; regions?: {ring: ArrayLike<number>; h: number}[]};
   /** Meshing policy; the native job refuses out-of-range values with code "option". */
   options?: {
     minimumTarget?: number;        // advisory minimum nominal size, >= 0 (0 off)
