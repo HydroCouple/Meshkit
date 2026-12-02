@@ -1,6 +1,54 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-01
+
+The desktop generator's remaining meshing behavior moves into the native core
+(`meshkit::core`, `meshkit::runtime`), and a browser can run mesh jobs
+through WebAssembly bindings.
+
+Added:
+
+- Terrain break lines: `extractTerrainLines` ports the desktop's break-line
+  detector and ranking (smoothed Hessian curvature, non-maximum suppression,
+  hysteresis, tracing, minimum length). `JobRequest::terrainLines` meshes
+  them as non-barrier edges, prepared after the patches as the desktop's
+  Legacy routing does; `JobOptions::quadsBetweenBreaklines` lays bank-pair
+  strips of quads between facing lines (streets, ditches).
+- Conduit strips: `JobRequest::stripWidths` places the desktop generator's
+  strips of quads along open lines, with its cuts at turns, end set-backs,
+  sizing and fit checks. `JobReport::stripsPlaced` and `stripsDropped`
+  count every strip; strip decisions follow the quad region decisions in
+  the planning list.
+- Terrain sizing: `TerrainBlockSizes` ports the desktop's Legacy terrain
+  block sizing (largest dyadic block within a vertical tolerance of the
+  bilinear surface); `JobRequest::sizeFieldFeatures` grades the size field;
+  `JobOptions::terrainPolicy` carries the constant or scaled tolerance rule.
+- `JobOptions::latticeSpacing` seeds one hexagonal lattice per size band
+  before refinement, as the desktop generator, so open ground stays
+  near-equilateral; `JobReport::latticeSeeds` counts the points.
+- `JobOptions::patchRouting` offers the desktop's Legacy patch routing
+  beside Unified planning: each quad region mapped on its own before the
+  strips, automatic open blocks from the desktop's pilot pass.
+- WebAssembly bindings (`wasm/`, `@hydrocouple/meshkit-wasm`): `runJob` runs
+  a mesh job in the browser and returns the owned buffers and the report.
+  The bindings marshal the graded size field, quad regions, corridor
+  patches and open blocks, the terrain tolerance rule, and
+  `simplifyConstraints` with the independent audit the desktop runs.
+
+Fixed:
+
+- A planned quad region is outlined by its patch boundary rather than its
+  ring, so a skewed or bent region no longer fails with "constraint crosses
+  another constraint".
+
+Breaking (Qt targets, transitional per CONTRIBUTING Section 8):
+
+- `mesh::InfilLookupTable::applyFallback` says whether keys no entry lists
+  receive the `fallback` row; an explicit None fallback switches infiltration
+  off for those cells. `saveLookupTableCsv` writes the `*` row only when it
+  is set and `loadLookupTableCsv` sets it when a `*` row is read, so a table
+  built in code must set it to keep its fallback. Before, a non-None fallback
+  was written unconditionally and a None one was dropped.
 
 Documentation:
 
@@ -21,6 +69,11 @@ Documentation:
   `blockedByFixed`; `MeshEdgeBC::operator==` (also compares `wallDrag`);
   `QuadRegionMode::Submapped` and `Free` (classifications that the generator
   meshes like `Mapped`); and `NATIVE_API.md` on the work limit.
+- The manuals adopt the HydroCouple website theme (dark mode, menu of the
+  live manuals) and are built with Doxygen 1.17.0, pinned and checksummed in
+  the Documentation workflow.
+- American spelling in comments, docstrings, documentation and messages;
+  identifiers, saved values, file names and keywords keep their spelling.
 
 ## 0.2.0 — first standalone release
 
