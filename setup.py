@@ -34,7 +34,7 @@ class NativeBuild(build_ext):
 
 # Distributed as hydrocouple.meshkit (PyPI refuses "meshkit" as too close to the
 # unrelated "mesh-kit"); the import package is still `meshkit`.
-setup(name="hydrocouple.meshkit", version="0.2.0", description="Independent mixed meshing with terrain certificates and streaming I/O",
+setup(name="hydrocouple.meshkit", version="0.3.0", description="Independent mixed meshing with terrain certificates and streaming I/O",
       url="https://github.com/HydroCouple/Meshkit",
       project_urls={"Source": "https://github.com/HydroCouple/Meshkit",
                     "Documentation": "https://www.hydrocouple.org/Meshkit/python/",
