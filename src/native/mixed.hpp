@@ -102,6 +102,25 @@ struct LegacyRegions {
     /// One decision per quad region, in region order.
     std::vector<plan::PatchDecision> decisions;
 };
+/// Acceptance limits of a fixed or planned patch: the job's angle, edge and size bounds, and its terrain
+/// certification when a terrain tolerance is set.
+inline plan::PatchLimits patchLimits(const JobRequest &r, const Providers &p,
+                                     const std::function<double(const Box2 &)> &maximumSize,
+                                     const std::function<double(const Box2 &)> &tolerance)
+{
+    plan::PatchLimits limits;
+    limits.minimumAngleDegrees = r.options.minimumAngleDegrees;
+    limits.minimumEdge = r.options.minimumEdge;
+    limits.maximumSize = maximumSize;
+    limits.cancelled = p.cancelled;
+    if (r.options.terrainTolerance > 0) {
+        limits.terrainTolerance = r.options.terrainTolerance;
+        limits.terrainToleranceForFootprint = tolerance;
+        limits.elevationAt = p.elevation;
+        limits.terrainBound = p.terrainBound;
+    }
+    return limits;
+}
 /**
  * @brief Plan the request's fixed, authored and automatic quad patches before triangulation.
  *
@@ -132,25 +151,6 @@ struct LegacyRegions {
  * fixed patches (`fixed_patch`), result counts above the job limits (`planning_limit`), or
  * from work.
  */
-/// Acceptance limits of a fixed or planned patch: the job's angle, edge and size bounds, and its terrain
-/// certification when a terrain tolerance is set.
-inline plan::PatchLimits patchLimits(const JobRequest &r, const Providers &p,
-                                     const std::function<double(const Box2 &)> &maximumSize,
-                                     const std::function<double(const Box2 &)> &tolerance)
-{
-    plan::PatchLimits limits;
-    limits.minimumAngleDegrees = r.options.minimumAngleDegrees;
-    limits.minimumEdge = r.options.minimumEdge;
-    limits.maximumSize = maximumSize;
-    limits.cancelled = p.cancelled;
-    if (r.options.terrainTolerance > 0) {
-        limits.terrainTolerance = r.options.terrainTolerance;
-        limits.terrainToleranceForFootprint = tolerance;
-        limits.elevationAt = p.elevation;
-        limits.terrainBound = p.terrainBound;
-    }
-    return limits;
-}
 inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
                                       const std::function<double(const Box2 &)> &maximumSize,
                                       const std::function<double(const Box2 &)> &tolerance,
