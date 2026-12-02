@@ -414,7 +414,12 @@ struct InfilLookupTable {
     QString key1Label;   //!< Caption of the first key column (CSV `# KEY1:`)
     QString key2Label;   //!< Caption of the second key column (CSV `# KEY2:`), two-key only
     QVector<InfilLookupEntry> entries; //!< Searched in order; the first match wins
-    InfilRow fallback; //!< Applied to unmatched keys
+    /*! Row for keys no entry lists. Read only when \ref applyFallback is true. */
+    InfilRow fallback;
+    /*! True: an unmatched key receives \ref fallback — including an explicit None, which
+     *  switches infiltration off for those cells. False (default): unmatched cells are left
+     *  as they are, and \ref fallback is ignored. Saved as the presence of the CSV `*` row. */
+    bool applyFallback = false;
 
     /**
      * @brief Copy the first classified entry matching one or two case-insensitive keys.
@@ -443,7 +448,7 @@ struct InfilLookupTable {
  * untouched on success. No source pointer retained.
  * @return True when commit succeeds, false on open/commit failure. Writes UTF-8,
  * 12-significant-digit numeric fields and '-' for NaN, with all five slots retained even if
- * unused. Non-None fallback writes as a * row; None fallback is omitted. No independent
+ * unused. The fallback writes as a * row only when applyFallback is set. No independent
  * write-count/stream-status validation or physical parameter validation is performed. Existing
  * destination replacement follows QSaveFile semantics.
  *
@@ -461,7 +466,8 @@ bool saveLookupTableCsv(const InfilLookupTable &table, const QString &path, QStr
  * success or null-destination refusal.
  * @return False only for null destination/open failure, true after parsing even empty/malformed
  * content. Unknown-method/header rows are skipped; absent/unparseable parameters stay NaN,
- * unknown destination falls back Lost, * key1 sets fallback and last fallback wins. KEY2
+ * unknown destination falls back Lost, * key1 sets fallback plus applyFallback and the last
+ * fallback wins. KEY2
  * metadata or nine-or-more columns selects two-key parsing; no CSV quoting, physical validation
  * or later read-error check is performed. Allocates owned entries, retains project-unit values
  * and does not mutate any mesh or engine.

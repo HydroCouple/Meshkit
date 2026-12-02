@@ -583,8 +583,10 @@ bool saveLookupTableCsv(const InfilLookupTable &table, const QString &path, QStr
         s << ',' << csvRowTail(e.row) << '\n';
     }
     // The fallback rides as a '*' keyed row — same spelling the
-    // [2D_INFILTRATION_DEFAULTS] section uses for its mesh-wide default.
-    if (!table.fallback.isNone()) {
+    // [2D_INFILTRATION_DEFAULTS] section uses for its mesh-wide default. Its
+    // presence is what says "unmatched keys receive this row": an explicit
+    // NONE fallback is written too, because it switches infiltration off.
+    if (table.applyFallback) {
         s << '*';
         if (table.twoKey)
             s << ",*";
@@ -656,9 +658,10 @@ bool loadLookupTableCsv(InfilLookupTable *table, const QString &path, QString *e
         e.key1 = f.value(0).trimmed();
         if (keys == 2)
             e.key2 = f.value(1).trimmed();
-        if (e.key1 == QLatin1String("*"))
+        if (e.key1 == QLatin1String("*")) {
             table->fallback = e.row;
-        else
+            table->applyFallback = true;
+        } else
             table->entries.append(e);
     }
 
