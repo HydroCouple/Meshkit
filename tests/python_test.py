@@ -39,6 +39,24 @@ class MeshKitTests(unittest.TestCase):
         gc.collect()
         np.testing.assert_equal(xyz,before)
 
+    def test_hilbert_order(self):
+        def run(order):
+            r=request()
+            r["options"]["hilbert_order"]=order
+            result=meshkit.run(r)
+            self.assertTrue(result.report["complete"],result.report)
+            self.assertEqual(result.report["resolved_options"]["hilbert_order"],order)
+            xyz=np.asarray(result.vertices)
+            cells=np.asarray(result.cells)
+            types=np.asarray(result.cell_types)
+            key=sorted(tuple(sorted(map(tuple,xyz[c[:t]].tolist()))) for c,t in zip(cells,types))
+            return types,key
+        generated_types,generated=run(False)
+        ordered_types,ordered=run(True)
+        self.assertEqual(generated,ordered)
+        # Triangles come before quads in the delivered order.
+        self.assertTrue(np.all(np.diff(ordered_types)>=0))
+
     def test_strided_inputs_and_shared_ids(self):
         r=request()
         r["points"]=np.array([[0.,0.,99.],[20.,0.,99.],[20.,20.,99.],[0.,20.,99.],[0.,0.,99.]])[:,:2]

@@ -319,6 +319,7 @@ JobOptions options(PyObject *d)
              "strict_sizing",
              "require_terrain_certification",
              "retain_input_mapping",
+             "hilbert_order",
              "limits",
              "automatic_blocks",
              "maximum_patch_cells",
@@ -348,6 +349,7 @@ JobOptions options(PyObject *d)
     BOOL(d, "strict_sizing", o.strictSizing);
     BOOL(d, "require_terrain_certification", o.requireTerrainCertification);
     BOOL(d, "retain_input_mapping", o.retainInputMapping);
+    BOOL(d, "hilbert_order", o.hilbertOrder);
     BOOL(d, "automatic_blocks", o.automaticBlocks);
     INT(d, "maximum_patch_cells", o.maximumPatchCells);
     INT(d, "maximum_automatic_blocks", o.maximumAutomaticBlocks);
@@ -632,6 +634,7 @@ PyObject *report(const JobReport &r)
                                  ? "resolution_aware"
                                  : "legacy_flatness"));
     put(resolved.p, "retain_input_mapping", PyBool_FromLong(o.retainInputMapping));
+    put(resolved.p, "hilbert_order", PyBool_FromLong(o.hilbertOrder));
     put(resolved.p, "maximum_patch_cells", PyLong_FromUnsignedLongLong(o.maximumPatchCells));
     put(resolved.p, "maximum_automatic_blocks", PyLong_FromLong(o.maximumAutomaticBlocks));
     put(resolved.p, "automatic_blocks", PyBool_FromLong(o.automaticBlocks));
