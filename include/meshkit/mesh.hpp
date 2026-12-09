@@ -288,4 +288,28 @@ struct OperationReport {
  */
 OperationReport validateMesh(const Mesh &, const Limits & = {},
                              const std::function<bool()> &cancelled = {});
+/**
+ * @brief Renumber a mesh's cells along a Hilbert curve of their centroids and its vertices by
+ * first use, so cells that touch sit close together in the arrays.
+ *
+ * An explicit solver that gathers neighbor cell states (such as the OpenSWMM 2D marcher, whose
+ * cell index is the file order) reads far fewer cache lines on the reordered mesh. Keys are the
+ * cell's area centroid quantized to 16 bits over the vertex bounding box; triangles come before
+ * quads; equal keys keep their order (stable sort); vertices no cell uses keep their relative order
+ * after the used ones. Reordering a mesh this function delivered leaves it unchanged. The curve,
+ * quantization and triangle keys are those of the desktop mesh::reorderMeshHilbert; a quad's
+ * centroid can differ from the desktop's in the last bits, so a desktop-ordered mixed mesh may see
+ * a few quads move.
+ *
+ * It is a pure permutation: cells, edges, paths and aliases are remapped, and cellIds, vertexIds
+ * and vertexMarkers move with their items. Corner order, regions, markers, labels and metadata are
+ * unchanged. Edge and path order are unchanged.
+ *
+ * @param[in,out] mesh Mesh to renumber; its corner, edge, path and alias indices must be in range.
+ *            An empty mesh is left as is.
+ * @param[out] vertexOldToNew Optional: receives each old vertex index's new index.
+ * @param[out] cellOldToNew Optional: receives each old cell index's new index.
+ */
+void reorderHilbert(Mesh &mesh, std::vector<Index> *vertexOldToNew = nullptr,
+                    std::vector<Index> *cellOldToNew = nullptr);
 }

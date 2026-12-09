@@ -3150,12 +3150,30 @@ static JobResult runPasses(const JobRequest &original, const Providers &provider
     result.report.message = "Mixed interface retries exhausted.";
     return result;
 }
+// JobOptions::hilbertOrder: deliver a complete mesh in Hilbert order and carry the result's vertex
+// and cell indices along.
+static void deliverHilbertOrder(JobResult &result, const JobOptions &o)
+{
+    if (!o.hilbertOrder || !result.report.complete())
+        return;
+    std::vector<Index> vertexMap, cellMap;
+    reorderHilbert(result.mesh, &vertexMap, &cellMap);
+    for (auto &v : result.inputVertexToOutput)
+        if (v != missingIndex)
+            v = vertexMap[v];
+    for (auto &e : result.report.examples)
+        if (e.cell != missingIndex)
+            e.cell = cellMap[e.cell];
+}
 JobResult runJob(const JobRequest &original, const Providers &providers, EventChannel *events)
 {
     const auto &o = original.options;
     if (!o.automaticBlocks || o.patchRouting != PatchRouting::Legacy ||
-        o.cells != CellPlan::AutomaticMixed)
-        return runPasses(original, providers, events, nullptr);
+        o.cells != CellPlan::AutomaticMixed) {
+        auto result = runPasses(original, providers, events, nullptr);
+        deliverHilbertOrder(result, o);
+        return result;
+    }
     // Legacy automatic blocks, as the desktop dialog's pilot pass (meshgenerationdialog.cpp
     // 2537-2602): mesh without blocks, place blocks where that mesh is nearly uniform and no
     // feature runs, and mesh again with them as quad regions; keep the first mesh when the second
@@ -3236,6 +3254,7 @@ JobResult runJob(const JobRequest &original, const Providers &providers, EventCh
         result.report.openBlocksPlaced = blocks.size();
     }
     result.report.resolvedOptions.automaticBlocks = o.automaticBlocks;
+    deliverHilbertOrder(result, o);
     publishCompleted(events, result.report);
     return result;
 }

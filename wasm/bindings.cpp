@@ -103,6 +103,7 @@ void applyOptions(meshkit::JobOptions& o, const val& options)
     o.strictSizing = boolOption(options, "strictSizing", o.strictSizing);
     o.requireTerrainCertification = boolOption(options, "requireTerrainCertification", o.requireTerrainCertification);
     o.retainInputMapping = boolOption(options, "retainInputMapping", o.retainInputMapping);
+    o.hilbertOrder = boolOption(options, "hilbertOrder", o.hilbertOrder);
     const auto order = stringOption(options, "coarseningOrder");
     if (order == "resolutionAware") o.coarseningOrder = meshkit::CoarseningOrder::ResolutionAware;
     else if (order == "legacyFlatness" || order.empty()) o.coarseningOrder = meshkit::CoarseningOrder::LegacyFlatness;

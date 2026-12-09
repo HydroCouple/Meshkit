@@ -467,3 +467,27 @@ test("constraint simplification: invalid input is refused, not crashed", async (
   assert.match(mesh.simplifyConstraints({features: [{...line, policy: {maxDeviation: -1}}]}).error, /^a: /);
   assert.ok(mesh.simplifyConstraints({features: []}).ok);
 });
+
+test("cells arrive in Hilbert order unless hilbertOrder is false, and they are the same cells", async () => {
+  const mesh = await create();
+  const square = {points: [0,0, 100,0, 100,100, 0,100], paths: [{kind:0,vertices:[0,1,2,3]}], maximumSize: 4, options: {cells: "triangles", strictSizing: false}};
+  // Sorted corner coordinates of every triangle, and the mean index distance between triangles sharing an edge.
+  const run = (hilbertOrder) => {
+    const r = mesh.runJob({...square, options: {...square.options, hilbertOrder}});
+    assert.ok(r.ok, r.message);
+    const keys = [], first = new Map();
+    let distance = 0, shared = 0;
+    for (let t = 0; t < r.triangles.length / 3; ++t) {
+      const v = Array.from(r.triangles.slice(3 * t, 3 * t + 3));
+      keys.push(v.map(i => r.xyz[3 * i] + "," + r.xyz[3 * i + 1]).sort().join(" "));
+      for (let k = 0; k < 3; ++k) {
+        const a = v[k], b = v[(k + 1) % 3], edge = Math.min(a, b) + ":" + Math.max(a, b);
+        if (first.has(edge)) { distance += t - first.get(edge); ++shared; } else first.set(edge, t);
+      }
+    }
+    return {keys: keys.sort(), distance: distance / shared};
+  };
+  const generated = run(false), ordered = run(true);
+  assert.deepEqual(ordered.keys, generated.keys);
+  assert.ok(ordered.distance < generated.distance / 4, generated.distance + " vs " + ordered.distance);
+});

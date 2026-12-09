@@ -198,6 +198,11 @@ Options
    * - ``retain_input_mapping``
      - ``True``
      - Fill :attr:`~meshkit.MeshResult.input_mapping`.
+   * - ``hilbert_order``
+     - ``True``
+     - Deliver cells along a Hilbert curve and vertices by first use, so
+       neighboring cells are close in the arrays; ``False`` keeps the
+       generation order.
    * - ``automatic_blocks``
      - ``False``
      - With ``"mixed"``, also place quadrilateral blocks in open areas.

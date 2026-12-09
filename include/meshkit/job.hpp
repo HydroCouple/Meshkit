@@ -134,6 +134,12 @@ struct JobOptions {
      */
     bool strictSizing = true, requireTerrainCertification = false, retainInputMapping = true;
     /**
+     * @brief When true (default), a complete job delivers its mesh renumbered by reorderHilbert():
+     * cells along a Hilbert curve, vertices by first use. JobResult::inputVertexToOutput and the
+     * cells of JobReport::examples refer to the delivered order. False keeps the generation order.
+     */
+    bool hilbertOrder = true;
+    /**
      * @brief Most cells one mapped patch may hold; default 250 000. A larger preferred patch is
      * declined; a larger required patch fails the job with RunStatus::ResourceLimit. It also scales
      * the tiles of automatic blocks.
@@ -373,8 +379,8 @@ struct JobException {
     /// Kind of exception: "size", "edge", "transition", "terrain" or "terrain_unknown".
     std::string code;
     /**
-     * @brief Index of the cell in the job's output Mesh::cells (for "transition", the lower of the
-     * two cell indices); missingIndex by default.
+     * @brief Index of the cell in the job's output Mesh::cells (for "transition", one of the two
+     * cells, the lower index in generation order); missingIndex by default.
      */
     Index cell = missingIndex;
     /**

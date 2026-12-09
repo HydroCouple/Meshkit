@@ -77,6 +77,7 @@ export interface MeshRequest {
     strictSizing?: boolean;        // default true: unresolved size conflicts fail the job
     requireTerrainCertification?: boolean;
     retainInputMapping?: boolean;  // default true: fills sourceVertex
+    hilbertOrder?: boolean;        // default true: cells along a Hilbert curve, vertices by first use
     coarseningOrder?: "legacyFlatness" | "resolutionAware";
     cells?: "triangles" | "automaticMixed";
     /**
