@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.3.2 — 2026-12-09
+
+Meshes leave a job in Hilbert order on every path, as the desktop generator
+already delivered them. Version 0.3.1 was tagged on these sources without a
+version bump, so it has no wheels; 0.3.2 is the same code with the version
+declared.
+
+Added:
+
+- `meshkit::reorderHilbert` renumbers a mesh's cells along a 16-bit Hilbert
+  curve over the vertex bounding box (triangles before quads, stable) and its
+  vertices by first use; a pure permutation that remaps edges, paths, aliases,
+  ids and markers. The keys are those of the desktop
+  `mesh::reorderMeshHilbert`.
+- `JobOptions::hilbertOrder` (default true; native, Python and WebAssembly):
+  a complete job delivers its mesh in that order, with
+  `JobResult::inputVertexToOutput` and the report's example cells referring
+  to the delivered numbering. False keeps the generation order.
+
+Changed:
+
+- A quad's centroid is the area centroid of its two halves weighted by signed
+  area, so a non-convex quad gets its true centroid; the desktop's can differ
+  in the last bits.
+
 ## 0.3.0 — 2026-12-01
 
 The desktop generator's remaining meshing behavior moves into the native core
