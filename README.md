@@ -43,7 +43,7 @@ set(MESHKIT_BUILD_QT OFF CACHE BOOL "" FORCE)   # Qt-free core, io and runtime
 set(MESHKIT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(MeshKit
     GIT_REPOSITORY https://github.com/HydroCouple/Meshkit.git
-    GIT_TAG        v0.3.0
+    GIT_TAG        v0.3.2
     GIT_SHALLOW    TRUE)
 FetchContent_MakeAvailable(MeshKit)
 target_link_libraries(my_mesher PRIVATE meshkit::core meshkit::io)
