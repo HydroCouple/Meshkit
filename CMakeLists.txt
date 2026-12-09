@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(MeshKit VERSION 0.3.0 LANGUAGES C CXX)
+project(MeshKit VERSION 0.3.1 LANGUAGES C CXX)
 
 # The standard C++ event API is independent of the optional transitional Qt targets.
 include(GNUInstallDirs)
