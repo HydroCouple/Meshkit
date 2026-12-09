@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qt-free mixed meshing with native terrain, read-only buffers and bounded jobs."""
 from ._meshkit import MeshResult, capabilities, prepare_sources, read, start, write
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 def run(request, *, raster=None, provider_identity="", progress=None, poll_interval=0.1):
     """Run in a native worker; deliver bounded progress batches on the caller thread.
