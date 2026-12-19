@@ -57,6 +57,7 @@ constexpr const char *kSecInfilDefaults = "[2D_INFILTRATION_DEFAULTS]"; // GG0a
 constexpr const char *kSecInfil = "[2D_INFILTRATION]";                  // GG0a
 constexpr const char *kSecInitHgl = "[2D_INITIAL_HGL]"; // initial water-surface elevation
 constexpr const char *kSecInitVelocity = "[2D_INITIAL_VELOCITY]"; // initial velocity, m/s
+constexpr const char *kSecRefinement = "[2D_REFINEMENT]"; // the mesh's refinement tree
 
 /*! Per-row pre-mesh BC accumulator: (cell, local edge, value). Resolved to
  *  a flat slot (`edgeSlot(cell, e)`) in a sized QVector<MeshEdgeBC> after the
@@ -752,6 +753,47 @@ QString parseSection(const QString &sectionName, const QStringList &bodyLines, M
         return {};
     }
 
+    // [2D_REFINEMENT] — BASE V1 V2 V3 | SPLIT NODE M12 M23 M31 (engine 2D AMR
+    // release 1): the red-green tree the cells are the closure of, kept in
+    // file order so a save writes the same tree back. Indices are stored as
+    // given; the engine checks them against the cells at initialize.
+    if (sectionName.compare(QLatin1String(kSecRefinement), Qt::CaseInsensitive) == 0) {
+        auto index = [](const QString &s, int *v) {
+            bool ok = false;
+            const int i = s.toInt(&ok);
+            if (!ok || i < 0)
+                return false;
+            *v = i;
+            return true;
+        };
+        for (const QString &raw : bodyLines) {
+            const QStringList tok = tokenize(raw);
+            if (tok.isEmpty())
+                continue;
+            if (tok[0].compare(QLatin1String("BASE"), Qt::CaseInsensitive) == 0) {
+                RefinementBaseRow r;
+                if (tok.size() < 4 || !index(tok[1], &r.v1) || !index(tok[2], &r.v2) ||
+                    !index(tok[3], &r.v3))
+                    return QStringLiteral("[2D_REFINEMENT] BASE needs three vertex indices "
+                                          "(got: %1)")
+                        .arg(raw.trimmed());
+                out.refineBase.append(r);
+            } else if (tok[0].compare(QLatin1String("SPLIT"), Qt::CaseInsensitive) == 0) {
+                RefinementSplitRow r;
+                if (tok.size() < 5 || !index(tok[1], &r.node) || !index(tok[2], &r.m12) ||
+                    !index(tok[3], &r.m23) || !index(tok[4], &r.m31))
+                    return QStringLiteral("[2D_REFINEMENT] SPLIT needs a node and three midpoint "
+                                          "indices (got: %1)")
+                        .arg(raw.trimmed());
+                out.refineSplit.append(r);
+            } else {
+                return QStringLiteral("[2D_REFINEMENT] row must start with BASE or SPLIT (got: %1)")
+                    .arg(raw.trimmed());
+            }
+        }
+        return {};
+    }
+
     // GG0a — [2D_INFILTRATION_OPTIONS] — PARAMETER VALUE. Only INFIL_STEP is
     // defined; anything else is ignored rather than rejected, so a file
     // written by a newer engine still loads.
@@ -1018,7 +1060,7 @@ SectionKind sectionKind(const QString &name)
     if (is(kSecInitVelocity))
         return SectionKind::InitVelocity;
     if (is(kSecVertexNodeMap) || is(kSecTriangleNodeMap) || is(kSecInfilOptions) ||
-        is(kSecInfilDefaults) || is(kSecInfil))
+        is(kSecInfilDefaults) || is(kSecInfil) || is(kSecRefinement))
         return SectionKind::Body;
     return SectionKind::Ignored;
 }

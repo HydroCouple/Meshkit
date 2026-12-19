@@ -64,6 +64,7 @@ constexpr const char *kSecInfil = "[2D_INFILTRATION]";
 // follows the mesh like the infiltration sections.
 constexpr const char *kSecInitHgl = "[2D_INITIAL_HGL]";
 constexpr const char *kSecInitVelocity = "[2D_INITIAL_VELOCITY]";
+constexpr const char *kSecRefinement = "[2D_REFINEMENT]"; // engine 2D AMR release 1
 
 /**
  * @brief Serialize ordered raw xyz vertices and optional tags with finite-double round-trip
@@ -178,6 +179,30 @@ QString formatTriangles(const MeshResult &mesh, const CouplingMap &coupling, dou
     QString out = formatCellSection(mesh, coupling, defaultMannings, /*quads=*/false);
     if (mesh.hasQuads())
         out += formatCellSection(mesh, coupling, defaultMannings, /*quads=*/true);
+    return out;
+}
+
+/**
+ * @brief Serialize the refinement tree the mesh is the closure of as `[2D_REFINEMENT]`.
+ * @param[in] mesh Borrowed rows, unchanged; written in tree order, no validation against the
+ * cells (the engine checks the tree at initialize).
+ * @return Empty when the mesh carries no BASE row, otherwise the section in the engine's own
+ * layout: `BASE V1 V2 V3` rows, then `SPLIT NODE M12 M23 M31` rows, zero-based.
+ */
+QString formatRefinement(const MeshResult &mesh)
+{
+    if (!mesh.hasRefinement())
+        return {};
+    QString out;
+    out.reserve(40 * (mesh.refineBase.size() + mesh.refineSplit.size()) + 96);
+    out += QLatin1String(kSecRefinement);
+    out += QLatin1String("\n;;BASE   V1       V2       V3\n;;SPLIT  Node     M12      M23      M31\n");
+    for (const RefinementBaseRow &r : mesh.refineBase)
+        out += QString::asprintf("%-8s %-8d %-8d %d\n", "BASE", r.v1, r.v2, r.v3);
+    for (const RefinementSplitRow &r : mesh.refineSplit)
+        out += QString::asprintf("%-8s %-8d %-8d %-8d %d\n", "SPLIT", r.node, r.m12, r.m23,
+                                 r.m31);
+    out += QChar('\n');
     return out;
 }
 
@@ -588,6 +613,7 @@ QString stripExistingMeshSections(const QString &originalText, bool alsoMeshFile
         QStringLiteral("[2D_VERTICES]"),
         QStringLiteral("[2D_TRIANGLES]"),
         QStringLiteral("[2D_QUADS]"),
+        QStringLiteral("[2D_REFINEMENT]"), // the tree behind the cells follows them
         QStringLiteral("[2D_VERTEX_NODE_MAP]"),
         QStringLiteral("[2D_TRIANGLE_NODE_MAP]"),
         QStringLiteral("[2D_BOUNDARY_CONDITIONS]"), // §V.VD.1
@@ -795,6 +821,9 @@ QString InpMeshWriter::buildSectionText(const MeshResult &mesh, const CouplingMa
 
     out += formatVertices(mesh);
     out += formatTriangles(mesh, coupling, defaultMannings);
+    // The refinement tree is the cells' own description, so it follows them
+    // into whichever file they land in.
+    out += formatRefinement(mesh);
     out += formatVertexNodeMap(mesh, coupling);
     out += formatTriangleNodeMap(mesh, coupling);
     // GG0a — [2D_INFILTRATION*] ride with the mesh, so they belong in
@@ -1576,7 +1605,8 @@ bool patchAttributeText(const QString &text, const MeshResult &mesh, QString *pa
 
     QString patched =
         stripSections(withoutHeaders, {QLatin1String(kSecVertices), QLatin1String(kSecTriangles),
-                                       QLatin1String(kSecQuads), QLatin1String(kSecVertexNodeMap),
+                                       QLatin1String(kSecQuads), QLatin1String(kSecRefinement),
+                                       QLatin1String(kSecVertexNodeMap),
                                        QLatin1String(kSecTriangleNodeMap),
                                        // Infiltration follows the GUI-owned mesh attributes.
                                        QLatin1String(kSecInfilOptions),
@@ -1595,6 +1625,7 @@ bool patchAttributeText(const QString &text, const MeshResult &mesh, QString *pa
     patched.prepend(header);
     patched.append(formatVertices(mesh));
     patched.append(formatTrianglesPreserving(mesh, tRows, qRows, defaultMannings));
+    patched.append(formatRefinement(mesh));
     patched.append(formatVertexNodeMap(mesh, cm));
     patched.append(formatTriangleNodeMap(mesh, cm));
     patched.append(formatInfilSections(mesh));

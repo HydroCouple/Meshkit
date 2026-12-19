@@ -94,8 +94,12 @@ struct ResolutionSettings {
     enum class Terrain {
         Adaptive, ///< Refine by elevation error against the terrain.
         Legacy,   ///< Legacy block-based terrain sizing.
-        Off       ///< No terrain refinement.
+        Off,      ///< No terrain refinement.
+        /*! Base mesh at the target size, then red-green refinement by elevation error through
+         *  the engine's refinement forest, up to hierarchyLevels; the mesh carries its tree. */
+        Hierarchical
     } terrain = Terrain::Adaptive;
+    int hierarchyLevels = 2; ///< Hierarchical terrain: largest refinement level, 1 to 4.
     /** @enum Reference
      *  Terrain reference: Averaged DEM, Full DEM, or Direct (full DEM read without a local
      *  copy). */
@@ -136,6 +140,8 @@ struct ResolutionSettings {
             if(toleranceM && !std::isfinite(terrainTolerancePolicy.tolerance(*toleranceM,terrainTolerancePolicy.referenceSize)))
                 return QStringLiteral("The terrain tolerance floor exceeds its resolved cap.");
         }
+        if (terrain == Terrain::Hierarchical && (hierarchyLevels < 1 || hierarchyLevels > 4))
+            return QStringLiteral("Hierarchical refinement needs a largest level between 1 and 4.");
         if (minimumEdgeM && !positive(*minimumEdgeM))
             return QStringLiteral("The separate minimum edge requirement must be a positive finite length.");
         if (sizing == Sizing::Legacy && minimumEdgeM)
@@ -193,9 +199,11 @@ struct ResolutionSettings {
                 {"transition", transition},
                 {"refineFeatures", refineFeatures},
                 {"alignTerrain", alignTerrain},
-                {"terrain", terrain == Terrain::Adaptive ? "adaptive"
-                            : terrain == Terrain::Legacy ? "legacy"
-                                                         : "off"},
+                {"terrain", terrain == Terrain::Adaptive       ? "adaptive"
+                            : terrain == Terrain::Legacy       ? "legacy"
+                            : terrain == Terrain::Hierarchical ? "hierarchical"
+                                                               : "off"},
+                {"hierarchyLevels", hierarchyLevels},
                 {"reference", reference == Reference::Averaged ? "averaged"
                               : reference == Reference::Full   ? "full"
                                                                : "direct"}};
@@ -247,9 +255,11 @@ struct ResolutionSettings {
         r.refineFeatures = o.value("refineFeatures").toBool(false);
         r.alignTerrain = o.value("alignTerrain").toBool(true);
         const QString mode = o.value("terrain").toString(), ref = o.value("reference").toString();
-        r.terrain = mode == "off"      ? Terrain::Off
-                    : mode == "legacy" ? Terrain::Legacy
-                                       : Terrain::Adaptive;
+        r.terrain = mode == "off"            ? Terrain::Off
+                    : mode == "legacy"       ? Terrain::Legacy
+                    : mode == "hierarchical" ? Terrain::Hierarchical
+                                             : Terrain::Adaptive;
+        r.hierarchyLevels = o.value("hierarchyLevels").toInt(r.hierarchyLevels);
         r.reference = ref == "direct" ? Reference::Direct
                       : ref == "full" ? Reference::Full
                                       : Reference::Averaged;

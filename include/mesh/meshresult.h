@@ -199,6 +199,19 @@ struct CellCoupling {
     bool areaSet = true; ///< False: row written without AREA.
 };
 
+/*! \brief One `[2D_REFINEMENT]` BASE row: the three vertices of a base triangle of the red-green
+ *  refinement tree the mesh is the closure of (engine 2D AMR release 1). */
+struct RefinementBaseRow {
+    int v1 = 0, v2 = 0, v3 = 0; ///< Zero-based vertex indices, counterclockwise.
+};
+
+/*! \brief One `[2D_REFINEMENT]` SPLIT row: a tree node split red and the vertex at each of its
+ *  edge midpoints. Node ids count the BASE rows first, then each SPLIT row's four children. */
+struct RefinementSplitRow {
+    int node = 0;              ///< Node split red.
+    int m12 = 0, m23 = 0, m31 = 0; ///< Vertices at the midpoints of edges V1V2, V2V3 and V3V1.
+};
+
 /*! \brief Result of \ref MeshGenerator::generate. */
 struct MeshResult {
     /// Mesh vertices; cells and edges index into this array. A generated mesh may keep
@@ -259,6 +272,11 @@ struct MeshResult {
     QHash<int, InfilRow> infilOverrides;    ///< Sparse, keyed by triangle index.
     InfilOptions infilOptions;              ///< [2D_INFILTRATION_OPTIONS].
 
+    /*! @brief `[2D_REFINEMENT]` rows, in tree order: the red-green refinement tree this mesh is
+     *  the conforming closure of. Empty when the mesh carries no tree. Written after the cells
+     *  and read back as given; the engine checks the tree against the cells at initialize. */
+    QVector<RefinementBaseRow> refineBase;
+    QVector<RefinementSplitRow> refineSplit; ///< SPLIT rows; see refineBase.
     bool ok = false;  ///< True only when the producer (generator or reader) succeeded.
     QString errorMsg; ///< Failure reason when ok is false; empty on success.
 
@@ -283,6 +301,7 @@ struct MeshResult {
      * Linear worst-case read-only traversal with early exit; no geometry validation or cached
      * state update.
      */
+    bool hasRefinement() const noexcept { return !refineBase.isEmpty(); }
     bool hasQuads() const noexcept
     {
         for (const MeshTriangle &t : triangles)

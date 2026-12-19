@@ -66,11 +66,60 @@ int main(int argc, char **argv)
         require(a.v0 == b.v0 && a.v1 == b.v1 && a.v2 == b.v2 && a.v3 == b.v3,
                 "roundtrip connectivity changed");
     }
+    require(!QString::fromUtf8(text).contains("[2D_REFINEMENT]"),
+            "a mesh without a tree must write no [2D_REFINEMENT] section");
+
+    // The refinement tree rides with the cells: rows written in tree order come back as given,
+    // through the sidecar and through an attribute patch of an .inp that carries them inline.
+    auto withTree = original;
+    withTree.refineBase = {{0, 1, 2}, {2, 1, 4}};
+    withTree.refineSplit = {{1, 5, 6, 7}};
+    require(withTree.hasRefinement() && !original.hasRefinement(), "hasRefinement follows BASE rows");
+    const auto treePath = dir.filePath("tree.2dm");
+    QFile treeFile(treePath);
+    require(treeFile.open(QIODevice::WriteOnly), "tree file must open");
+    const auto treeText = mesh::InpMeshWriter::buildSectionText(withTree, {}, .035, units).toUtf8();
+    require(treeText.contains("[2D_REFINEMENT]\n;;BASE   V1       V2       V3\n"
+                              ";;SPLIT  Node     M12      M23      M31\n"
+                              "BASE     0        1        2\nBASE     2        1        4\n"
+                              "SPLIT    1        5        6        7\n"),
+            "the section is written in the engine's layout");
+    require(treeFile.write(treeText) == treeText.size(), "tree text must be written");
+    treeFile.close();
+    const auto readTree = mesh::InpMeshReader::read(treePath);
+    require(readTree.hasMesh && readTree.errorMsg.isEmpty(), qPrintable(readTree.errorMsg));
+    require(readTree.mesh.refineBase.size() == 2 && readTree.mesh.refineSplit.size() == 1,
+            "roundtrip must keep every BASE and SPLIT row");
+    require(readTree.mesh.refineBase[1].v1 == 2 && readTree.mesh.refineBase[1].v2 == 1 &&
+                readTree.mesh.refineBase[1].v3 == 4,
+            "BASE rows must come back in order and verbatim");
+    require(readTree.mesh.refineSplit[0].node == 1 && readTree.mesh.refineSplit[0].m12 == 5 &&
+                readTree.mesh.refineSplit[0].m23 == 6 && readTree.mesh.refineSplit[0].m31 == 7,
+            "SPLIT rows must come back verbatim");
+    const auto inlinePath = dir.filePath("tree_inline.inp");
+    QFile inlineFile(inlinePath);
+    require(inlineFile.open(QIODevice::WriteOnly), "inline file must open");
+    inlineFile.write("[TITLE]\ntree\n\n");
+    inlineFile.write(treeText);
+    inlineFile.close();
+    QString patchError;
+    require(mesh::InpMeshWriter::patchAttributeSections(inlinePath, readTree.mesh, &patchError, .035),
+            qPrintable(patchError));
+    const auto patched = mesh::InpMeshReader::read(inlinePath);
+    require(patched.hasMesh && patched.mesh.refineBase.size() == 2 &&
+                patched.mesh.refineSplit.size() == 1,
+            "an attribute patch must keep the tree, once");
+    QFile patchedFile(inlinePath);
+    require(patchedFile.open(QIODevice::ReadOnly), "patched file must open");
+    require(QString::fromUtf8(patchedFile.readAll()).count("[2D_REFINEMENT]") == 1,
+            "an attribute patch must not duplicate the section");
+    patchedFile.close();
+
     const auto smsPath = dir.filePath("streamed.2dm");
     QFile smsFile(smsPath); require(smsFile.open(QIODevice::WriteOnly), "SMS fixture open");
     smsFile.write("MESH2D\nE3T 8 10 20 30 earth\nND 10 0 0 1\nND 20 2 0 2\nND 30 0 2 3\nNS 10 -20\nUNSUPPORTED data\n");smsFile.close();
     QStringList warnings;const auto streamed=mesh::Sms2dmReader::read(smsPath,false,&warnings);
     require(streamed.ok,qPrintable(streamed.errorMsg));require(streamed.triangles[0].tag=="matearth","legacy tag retained");
     require(streamed.boundaryEdges.size()==1,"node string retained");require(!warnings.empty(),"unknown card reported");
-    std::cout << "Standalone generation and mixed-cell SMS/native mesh codec roundtrip passed.\n";
+    std::cout << "Standalone generation, mixed-cell SMS/native mesh codec and refinement-tree roundtrips passed.\n";
 }
