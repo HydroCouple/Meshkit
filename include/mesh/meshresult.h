@@ -202,14 +202,18 @@ struct CellCoupling {
 /*! \brief One `[2D_REFINEMENT]` BASE row: the three vertices of a base triangle of the red-green
  *  refinement tree the mesh is the closure of (engine 2D AMR release 1). */
 struct RefinementBaseRow {
-    int v1 = 0, v2 = 0, v3 = 0; ///< Zero-based vertex indices, counterclockwise.
+    int v1 = 0; ///< First vertex, zero-based; V1 V2 V3 are counterclockwise.
+    int v2 = 0; ///< Second vertex.
+    int v3 = 0; ///< Third vertex.
 };
 
 /*! \brief One `[2D_REFINEMENT]` SPLIT row: a tree node split red and the vertex at each of its
  *  edge midpoints. Node ids count the BASE rows first, then each SPLIT row's four children. */
 struct RefinementSplitRow {
-    int node = 0;              ///< Node split red.
-    int m12 = 0, m23 = 0, m31 = 0; ///< Vertices at the midpoints of edges V1V2, V2V3 and V3V1.
+    int node = 0; ///< Node split red.
+    int m12 = 0;  ///< Vertex at the midpoint of edge V1V2.
+    int m23 = 0;  ///< Vertex at the midpoint of edge V2V3.
+    int m31 = 0;  ///< Vertex at the midpoint of edge V3V1.
 };
 
 /*! \brief Result of \ref MeshGenerator::generate. */
@@ -295,13 +299,14 @@ struct MeshResult {
             n += t.isQuad() ? 1 : 0;
         return n;
     }
+    /*! \brief Whether the mesh carries a refinement tree (`[2D_REFINEMENT]` rows). */
+    bool hasRefinement() const noexcept { return !refineBase.isEmpty(); }
     /**
      * @brief Determine whether any stored cell has a nonnegative fourth identifier.
      * @return True at the first quad-classified cell, false for an empty array or all triangles.
      * Linear worst-case read-only traversal with early exit; no geometry validation or cached
      * state update.
      */
-    bool hasRefinement() const noexcept { return !refineBase.isEmpty(); }
     bool hasQuads() const noexcept
     {
         for (const MeshTriangle &t : triangles)
