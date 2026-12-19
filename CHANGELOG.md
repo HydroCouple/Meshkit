@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.3 — 2026-12-19
+
+A mesh can carry the red-green refinement tree it is the conforming closure of,
+for the engine's 2D adaptive mesh refinement (release 1), and the resolution
+settings know the mesher mode that builds one.
+
+Added:
+
+- `MeshResult::refineBase` / `refineSplit` (`RefinementBaseRow`,
+  `RefinementSplitRow`) and `hasRefinement()`: the `[2D_REFINEMENT]` rows,
+  `BASE V1 V2 V3` and `SPLIT NODE M12 M23 M31`, in tree order. `InpMeshWriter`
+  writes the section after the cells on every path (section text, sidecar,
+  inline, attribute patch) in the engine's own layout and strips it with the
+  other mesh sections; `InpMeshReader` reads it back verbatim. A mesh without
+  rows writes nothing new.
+- `ResolutionSettings::Terrain::Hierarchical` with `hierarchyLevels` (1 to 4):
+  the base mesh at the target size, then refinement by elevation error through
+  the engine's refinement forest, level by level. Serialized as
+  `"terrain": "hierarchical"` and `"hierarchyLevels"`; older readers fall back
+  to adaptive.
+
 ## 0.3.2 — 2026-12-09
 
 Meshes leave a job in Hilbert order on every path, as the desktop generator
