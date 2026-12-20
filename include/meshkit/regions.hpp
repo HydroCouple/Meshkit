@@ -184,6 +184,25 @@ bool pointInRing(const Polygon &ring, const Point2 &p);
 bool pointInRegion(const Polygon &ring, const Vector<Polygon> &holes, const Point2 &p);
 
 /**
+ * @brief Whether a closed box meets the area a ring encloses.
+ * @param[in] ring Borrowed finite planar ring, unchanged; a closing duplicate is ignored.
+ * @param[in] box Borrowed box in the same frame; a zero-size box is a point.
+ * @return True when a ring vertex lies in the box, a ring edge meets the box, or the box lies
+ * inside the ring (its centre is inside and no edge meets it); false for fewer than three
+ * vertices. Exact arithmetic on the given doubles; boundaries count as meeting.
+ *
+ * @details The footprint test behind size zones and quad-region caps: a cell is capped by a
+ * zone only where it really meets the zone, not everywhere in the zone's bounding box.
+ */
+bool ringMeetsBox(const Polygon &ring, const Box2 &box);
+
+/**
+ * @brief ringMeetsBox() for a ring with holes: false as well when the box lies wholly inside
+ * one hole (no hole edge meets it and its centre is inside the hole).
+ */
+bool regionMeetsBox(const Polygon &ring, const Vector<Polygon> &holes, const Box2 &box);
+
+/**
  * @brief Reject proper nonadjacent edge crossings using plain double orientation signs.
  * @param[in] ring Borrowed finite planar sequence, unchanged; fuzzy closing duplicate ignored.
  * @return False for fewer than three open entries or a proper crossing, true otherwise. Endpoint

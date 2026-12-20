@@ -56,6 +56,9 @@ struct SweptPatch {
     /// segment is cut into ceil(length/along) equal parts (a ratio within a tiny tolerance of
     /// an integer is snapped to it).
     double along = 0.0;
+    /// Cell shape, length over width: > 0 sets the station spacing to aspect × width / across
+    /// (then \c along must be 0); 0 (default) uses \c along. Finite, at most 8.
+    double aspect = 0.0;
     Text tag; ///< Label copied to PatchMesh::tag and to every generated quad.
 };
 
@@ -75,9 +78,36 @@ struct BankPairPatch {
     int across = 0; ///< Quads across between the banks at every station; must be >= 1.
     /// Target station spacing, XY units, measured on the longer bank; must be finite and >= 0.
     /// Each interval of the station union is cut into ceil(advance/along) parts (a ratio within
-    /// a tiny tolerance of an integer is snapped to it).
+    /// a tiny tolerance of an integer is snapped to it). Used when \c aspect is 0.
     double along = 0.0;
+    /*! Cell shape, length over width; 0 (default) keeps the station rule above. > 0 (finite, at
+     *  most 8) selects midline stations: the corridor's midline is traced between the banks,
+     *  each station is a cross line perpendicular to it that meets both banks (so stations are
+     *  paired by projection, not by arc fraction), interior rows divide the cross line evenly,
+     *  and the cells are aspect × local width / across long, shortened where the midline turns
+     *  by more than #maximumTurnDegrees over one cell or where a bank chord would leave a bank
+     *  vertex more than #bankDeviation away. The bank ends stay exact; bank vertices between
+     *  stations are no longer patch vertices. \c along must then be 0. */
+    double aspect = 0.0;
+    /// Midline stations: the largest turn of the midline across one cell, degrees in (0, 90];
+    /// default 15 (one cell turns the flow by no more than this).
+    double maximumTurnDegrees = 15.0;
+    /// Midline stations: the largest distance a bank vertex may lie from the chord that
+    /// replaces it between two stations, XY units; 0 (default) means a tenth of the local width.
+    double bankDeviation = 0.0;
     Text tag; ///< Label copied to PatchMesh::tag and to every generated quad.
+};
+
+/*! \brief How makeBankPairPatch() shaped a midline-station patch (BankPairPatch::aspect > 0):
+ *  where and why cells were shortened. Zero for the station-union rule. */
+struct BankPairShaping {
+    int stations = 0;            ///< Stations placed, bank ends included.
+    int turnLimited = 0;         ///< Stations added by the turn rule (maximumTurnDegrees).
+    int deviationLimited = 0;    ///< Stations added by the bank deviation rule.
+    double requestedAlong = 0;   ///< aspect × mean width / across, XY units.
+    double shortestAlong = 0;    ///< Shortest midline interval between stations, XY units.
+    double meanAspect = 0;       ///< Mean cell length over width over the patch.
+    double largestTurnDegrees = 0; ///< Largest midline turn across one cell, degrees.
 };
 
 /*! \brief A polyline through a patch's vertices that must be reported as
@@ -141,7 +171,8 @@ PatchMesh makeSweptPatch(const SweptPatch &p, Text *err = nullptr);
 /*! \brief Build a conforming strip between two simple, disjoint banks.
  *  Rejects ambiguous endpoint pairing, touching/crossing banks, folded cells,
  *  unrepresentable station geometry and unsafe subdivision counts. */
-PatchMesh makeBankPairPatch(const BankPairPatch &p, Text *err = nullptr);
+PatchMesh makeBankPairPatch(const BankPairPatch &p, Text *err = nullptr,
+                            BankPairShaping *shaping = nullptr);
 
 // ── Quad-region redesign (QUAD_MESHING_REDESIGN_PLAN_2026-09-06.md §4.2) ───
 

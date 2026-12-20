@@ -315,6 +315,62 @@ bool pointInRegion(const Polygon &ring, const Vector<Polygon> &holes, const Poin
     return true;
 }
 
+namespace
+{
+// Liang-Barsky: whether segment ab meets the closed box (a point box included).
+bool segmentMeetsBox(const Point2 &a, const Point2 &b, const Box2 &box)
+{
+    const double dx = b.x() - a.x(), dy = b.y() - a.y();
+    const double p[4] = {-dx, dx, -dy, dy};
+    const double q[4] = {a.x() - box.left(), box.right() - a.x(), a.y() - box.top(),
+                         box.bottom() - a.y()};
+    double t0 = 0, t1 = 1;
+    for (int k = 0; k < 4; ++k) {
+        if (p[k] == 0) {
+            if (q[k] < 0)
+                return false;
+            continue;
+        }
+        const double t = q[k] / p[k];
+        if (p[k] < 0)
+            t0 = std::max(t0, t);
+        else
+            t1 = std::min(t1, t);
+    }
+    return t0 <= t1;
+}
+} // namespace
+
+bool ringMeetsBox(const Polygon &ring, const Box2 &box)
+{
+    const int n = ring.size();
+    if (n < 3)
+        return false;
+    const Box2 b = box.normalized();
+    for (int i = 0, j = n - 1; i < n; j = i++)
+        if (b.contains(ring[i]) || segmentMeetsBox(ring[j], ring[i], b))
+            return true;
+    return pointInRing(ring, b.center());
+}
+
+bool regionMeetsBox(const Polygon &ring, const Vector<Polygon> &holes, const Box2 &box)
+{
+    if (!ringMeetsBox(ring, box))
+        return false;
+    const Box2 b = box.normalized();
+    for (const auto &hole : holes) {
+        const int n = hole.size();
+        if (n < 3 || !pointInRing(hole, b.center()))
+            continue;
+        bool edgeMeets = false;
+        for (int i = 0, j = n - 1; i < n && !edgeMeets; j = i++)
+            edgeMeets = b.contains(hole[i]) || segmentMeetsBox(hole[j], hole[i], b);
+        if (!edgeMeets)
+            return false;
+    }
+    return true;
+}
+
 bool pointInRing(const Polygon &ring, const Point2 &p)
 {
     const int n = openCount(ring);

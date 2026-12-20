@@ -1253,10 +1253,12 @@ PatchMesh makeSweptPatch(const SweptPatch &p, Text *err)
  * fractions/counts/points, folded cells and remote contacts. This is normalized arc
  * correspondence, not a surveyed station match. No source reordering or cancellation.
  */
-PatchMesh makeBankPairPatch(const BankPairPatch &p, Text *err)
+PatchMesh makeBankPairPatch(const BankPairPatch &p, Text *err, BankPairShaping *shaping)
 {
     if (err)
         err->clear();
+    if (shaping)
+        *shaping = BankPairShaping();
     const auto fail = [&](const Text &message) {
         if (err)
             *err = message;

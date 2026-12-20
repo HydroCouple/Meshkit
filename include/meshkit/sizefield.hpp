@@ -89,17 +89,22 @@ struct SizeFieldOptions {
      *  <= 0 or non-finite = no bound at that point. Sampled once per grid
      *  cell center. Null = no terrain term. */
     std::function<double(double, double)> terrainSizeAt;
-    /*! Polygon overrides: inside \c ring the size is min'd with \c h. */
+    /*! Polygon overrides: inside \c ring (and outside its \c holes) the size is min'd with
+     *  \c h. */
     struct Region {
         /// Implicitly closed polygon. Entries of regions cap grid centers inside it (odd-even
-        /// rule); box queries use only its bounding box.
+        /// rule, outside every hole); a box query is capped where the box meets the ring
+        /// (plan::regionMeetsBox()), not everywhere in the ring's bounding box.
         Polygon ring;
         /// Size cap in mesh units. In regions a value not > 0 (including NaN) disables the
         /// entry; in terrainRegions it must be positive and finite or build() fails.
         double h = 0.0;
+        /// Rings inside \c ring where the cap does not apply; may be empty.
+        Vector<Polygon> holes;
     };
-    /*! Size caps applied at grid centers inside each ring, and by bounding box in
-     *  SizeField::minimumSizeInBox(); the area floor still raises them. */
+    /*! Size caps applied at grid centers inside each ring, and to every box that meets the ring
+     *  in SizeField::minimumSizeInBox(); the area floor still raises them. A region narrower
+     *  than the grid pitch still binds the box queries. */
     Vector<Region> regions;
     Vector<Region>
         terrainRegions; ///< Finer prescribed directional scales; footprint terrain queries only.

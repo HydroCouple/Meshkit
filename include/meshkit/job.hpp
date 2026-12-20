@@ -20,6 +20,8 @@ enum class CellPlan : std::uint8_t { Triangles, AutomaticMixed };
 
 /** @brief How runJob() places quad regions and automatic blocks (JobOptions::patchRouting). */
 enum class PatchRouting : std::uint8_t { Unified, Legacy };
+/// Station placement of bank-pair strips; see JobOptions::corridorStations.
+enum class CorridorStations { ArcFraction, Midline };
 /// @var PatchRouting::Unified
 /// @brief The desktop's "Unified patch planning" (the default): quad regions, fixed patches and
 ///        automatic blocks are planned jointly (plan::planQuadRegions()) after the conduit strips.
@@ -203,6 +205,21 @@ struct JobOptions {
      */
     double stripSizeScale = 1;
     /**
+     * @brief Cell shape of conduit strips and bank-pair strips, length over width, in [1, 5];
+     * default 2 (0.3.3 built cells at most twice as long as wide). A strip's cells are at most
+     * this many times as long as wide, and the length is also capped by the size bound beside
+     * the strip (plan::PatchLimits::lengthFactor is set to this value for strips).
+     */
+    double stripAspect = 2;
+    /**
+     * @brief How bank-pair strips (quadsBetweenBreaklines) place their stations; default
+     * CorridorStations::ArcFraction, the 0.3.3 rule. CorridorStations::Midline uses
+     * plan::BankPairPatch::aspect = #stripAspect: cross lines perpendicular to the corridor
+     * midline, cells shortened where it bends (15 degrees per cell) or where a bank chord
+     * would stray; the planning decision records the shaping.
+     */
+    CorridorStations corridorStations = CorridorStations::ArcFraction;
+    /**
      * @brief Shortest terrain line piece kept (JobRequest::terrainLines), XY units, finite and
      * >= 0; 0 (default) means four floor sizes, as the desktop generator's terrainMinLineLength.
      * The desktop dialog passes the resolution's minimum break-line length, by default four
@@ -240,6 +257,15 @@ struct JobOptions {
  * runJob() only reads it. Coordinates are XY plane units of one Cartesian frame. Each
  * optional per-point array is either empty or exactly as long as #points.
  */
+/**
+ * @brief A size zone: a polygon whose cells may be no larger than maximumSize (JobRequest::sizeZones).
+ */
+struct SizeZone {
+    plan::Polygon ring;                ///< Three or more finite XY points, closed implicitly.
+    plan::Vector<plan::Polygon> holes; ///< Rings inside #ring where the zone does not apply.
+    double maximumSize = 0;            ///< Largest nominal cell size inside, XY units; > 0 and finite.
+    std::string tag;                   ///< Name copied to JobReport::zones; may be empty.
+};
 struct JobRequest {
     /**
      * @brief Mandatory source points: at least three, at most Limits::maxVertices. A point outside
@@ -319,6 +345,17 @@ struct JobRequest {
      * lines given, the pieces kept and the lines dropped.
      */
     std::vector<std::vector<Point2>> terrainLines;
+    /**
+     * @brief Size zones: polygons with a largest cell size (see SizeZone). Every delivered cell
+     * that meets a zone (plan::regionMeetsBox() on its XY bounding box) has a nominal size of at
+     * most the zone's value: the smallest value wins where zones overlap, the global maximum
+     * applies outside them, and the sizing audit reports each zone (JobReport::zones). A zone
+     * does not constrain cell edges to its outline (give the outline as a path for that) and
+     * does not choose cell types. With #sizeField the zones also enter its regions, so the
+     * field grades into them at its gradation. A zone smaller than options.minimumTarget is
+     * noted in JobReport::warnings.
+     */
+    std::vector<SizeZone> sizeZones;
     /**
      * @brief Optional graded size field built from the source paths and marked points; its bound is
      * combined with Providers::maximumSize (smallest positive value). footprintBounds is forced on.
@@ -494,6 +531,22 @@ struct JobReport : OperationReport {
      * check.
      */
     std::uint64_t terrainConflicts = 0, terrainUnknown = 0, terrainExempt = 0;
+    /**
+     * @brief Quads: the largest cell length over width (means of opposite sides), and the
+     * largest cell length over the size bound at the cell; both 0 without quads (or, for the
+     * ratio, without a bound). A quad's nominal size for the audit is its width, so a requested
+     * rectangle is not a size conflict; its length is reported here.
+     */
+    double largestQuadAspect = 0, largestQuadLengthRatio = 0;
+    /// One entry per JobRequest::sizeZones, in order: the cells that meet the zone.
+    struct ZoneAudit {
+        std::string tag;         ///< SizeZone::tag.
+        double maximumSize = 0;  ///< SizeZone::maximumSize.
+        double largestSize = 0;  ///< Largest nominal size among the cells that meet the zone.
+        std::uint64_t cells = 0; ///< Cells that meet the zone.
+        std::uint64_t over = 0;  ///< Of those, cells whose nominal size exceeds maximumSize.
+    };
+    std::vector<ZoneAudit> zones;
     /**
      * @brief Advisory notes on the input that did not stop the job, in English; empty when
      * there is none. Today: coordinates that look like longitude and latitude in degrees.

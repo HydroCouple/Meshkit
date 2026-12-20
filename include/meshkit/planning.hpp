@@ -76,10 +76,15 @@ struct PatchLimits {
     /// #terrainTolerance and enables the terrain check; a result that is not finite and > 0
     /// fails the patch (not repairable).
     std::function<double(const Box2 &)> terrainToleranceForFootprint;
-    /// Maximum cell size, XY units, for an XY bounding box, compared with sqrt(cell area). 0
-    /// means no cap; negative or non-finite fails (not repairable); exceeding it is repairable.
+    /// Maximum cell size, XY units, for an XY bounding box. A cell passes when its equal-area
+    /// side or its width (the shorter mean of opposite sides) is within it. 0 means no cap;
+    /// negative or non-finite fails (not repairable); exceeding it is repairable.
     /// planQuadRegions() also calls it with a region's bounding box to shrink initial spacing.
     std::function<double(const Box2 &)> maximumSize;
+    /// With #maximumSize: the largest permitted cell length (the longer mean of opposite sides)
+    /// as a multiple of the size bound; 0 (default) leaves the length unbounded. The job sets a
+    /// strip's aspect here (JobOptions::stripAspect). Exceeding it is repairable.
+    double lengthFactor = 0;
     /// Ground elevation, Z units, at (x, y) in XY units. Required when the terrain check is
     /// enabled; a non-finite value means unknown coverage and fails (not repairable).
     std::function<double(double, double)> elevationAt;
