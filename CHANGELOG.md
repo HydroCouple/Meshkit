@@ -1,5 +1,62 @@
 # Changelog
 
+## Unreleased
+
+Fixes for the four problems a downstream river-channel mesher reported against
+0.3.3, with the longitude/latitude note they asked for. Meshes that did not hit
+them are unchanged.
+
+Fixed:
+
+- A quad region or fixed patch whose corner is computed as a point on a slanted
+  boundary or line segment, and so lies a few ulps off it, failed with
+  `cdt: constraint crosses another constraint` (near the origin as well as at
+  state-plane coordinates). The job now moves a corner within 1e-9 of the
+  coordinate magnitude onto the segment and splits the segment there, and
+  splits a segment at the stations of a patch side that runs along it, so the
+  boundary and the patch share those vertices. Corners exactly on a segment
+  are handled as before.
+- A fixed patch of rectangular cells was refused with `Mapped cell exceeds its
+  footprint size limit` once a nearby line's graded size reached it, because
+  the cell was judged by its equal-area side; planned 3:1 cells were refined
+  to squares for the same reason. A mapped cell now passes the bound by its
+  equal-area side or by its width (`plan::assessPlannedPatch`), and the
+  sizing audit judges a quad the same way. The cell's length is not bounded
+  by this check.
+- `RasterSurface` answered NaN outside its node centres, so a mesh area that
+  reached the extent a raster's pixels cover failed with `Elevation provider
+  returned a nonfinite delivered height`. It now holds the outer node's value
+  up to one node spacing beyond the node extent, in `elevation()` and in
+  `query()`, the rule the desktop and the WebAssembly line-ranking sampler
+  already applied.
+
+Added:
+
+- `plan::QuadRegion::fitTerrain` and `plan::PatchMesh::fitTerrain` (Python
+  `fit_terrain`, WebAssembly `fitTerrain`; default true). False leaves the
+  region's or fixed patch's cells out of the terrain tolerance: no refinement
+  or repair against the terrain, and the audit counts them as
+  `JobReport::terrainExempt` (`terrain_exempt`, `terrainExempt`) instead of
+  checking them. For a channel whose bed the caller sets after meshing, where
+  a hydro-flattened lidar surface is the water, not the bed; on 0.3.3 a 0.25
+  tolerance turned such a channel's 112 quads into 7,168.
+- `JobReport::warnings` (`warnings` in Python and WebAssembly): advisory notes
+  that did not stop the job. One is issued, with a `Severity::Warning`
+  diagnostic event, when every coordinate lies within 180 by 90, the extent is
+  at most 10 units and the requested cell size is at least that extent: the
+  input looks like longitude and latitude in degrees.
+
+Changed:
+
+- Messages name their places: `cdt: constraint crosses another constraint`
+  gives both segments and where they meet; `The patch crosses a protected
+  boundary or line` gives the patch side and the segment; the footprint
+  refusal gives the cell, its size, its width and the limit; the nonfinite
+  height failure gives the count and the first location.
+- Patches are certified against the heights their cells are delivered with
+  (authored heights first, then the provider's), as the final audit judges
+  them.
+
 ## 0.3.3 — 2026-12-19
 
 A mesh can carry the red-green refinement tree it is the conforming closure of,

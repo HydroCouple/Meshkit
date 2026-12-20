@@ -85,9 +85,9 @@ other fields explain the outcome.
    * - ``edge_conflicts``, ``size_conflicts``, ``transition_conflicts``
      - Edges shorter than ``minimum_edge``, cells larger than their size limit,
        neighbours beyond ``adjacent_ratio``.
-   * - ``terrain_conflicts``, ``terrain_unknown``
-     - Cells whose terrain bound exceeds the tolerance, or could not be
-       established.
+   * - ``terrain_conflicts``, ``terrain_unknown``, ``terrain_exempt``
+     - Cells whose terrain bound exceeds the tolerance, could not be
+       established, or were left out by ``fit_terrain``.
    * - ``largest_adjacent_ratio``, ``largest_terrain_ratio``
      - Worst measured values.
    * - ``planned_patches``, ``planning_retries``, ``shared_sides``
@@ -102,6 +102,9 @@ other fields explain the outcome.
        The counters above hold the totals.
    * - ``resolved_options``
      - The options the job actually used, defaults filled in.
+   * - ``warnings``
+     - Advisory notes that did not stop the job, as text; today only that the
+       coordinates look like longitude and latitude in degrees.
 
 A report from :func:`meshkit.read` has the same keys, with the job-specific
 counters at zero.

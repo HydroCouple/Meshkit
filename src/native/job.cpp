@@ -6,8 +6,10 @@
 #include "sourcechains.hpp"
 #include "regionlimits.hpp"
 #include "meshkit/constraintaudit.hpp"
+#include <cstdio>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -1511,8 +1513,14 @@ LegacyRegions placeLegacyRegions(const JobRequest &r,
                     if (mask.size() >= 3 && inRing(mask, center))
                         err = "Local triangles-only region takes priority.";
             }
-            if (err.empty())
-                err = plan::assessPlannedPatch(pm, *gate).reason;
+            if (err.empty()) {
+                auto limits = *gate;
+                if (!region.fitTerrain) {
+                    limits.terrainTolerance = 0;
+                    limits.terrainToleranceForFootprint = nullptr;
+                }
+                err = plan::assessPlannedPatch(pm, limits).reason;
+            }
         }
         if (err.empty())
             err = stripMisfit(outline, regionOwner + int(i), domain, checker, nodes, patchRings,
@@ -1748,6 +1756,17 @@ struct FloorSize {
     std::vector<std::vector<Point2>> preview;
     const LegacyRegions *legacy = nullptr;
 };
+// Ten significant digits, enough to tell state-plane coordinates apart in a message.
+static std::string formatNumber(double v)
+{
+    char text[32];
+    std::snprintf(text, sizeof text, "%.10g", v);
+    return text;
+}
+static std::string formatPoint(Point2 p)
+{
+    return "(" + formatNumber(p.x()) + ", " + formatNumber(p.y()) + ")";
+}
 // One pass of runJob() (see runPasses()): whether its final attempt publishes the Completed
 // event, and for the Legacy pilot pass the terrain pieces that attempt kept (a loop closed) and
 // the planning region of each of its patches.
@@ -1941,6 +1960,37 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         if (!hasOuter)
             fail("domain", "An explicit outer path is required; no bounding box is inferred.");
         work.memory(request.points.size() * 256ull + sourceEdges * 128ull);
+        // Input that looks like longitude and latitude (feedback on 0.3.3, 2026-12-20): every
+        // point within 180 by 90, an extent of at most 10 units, and a requested cell size at
+        // least that extent, which no projected domain asks for. A note, not a failure.
+        {
+            double x0 = request.points.front().x(), x1 = x0, y0 = request.points.front().y(),
+                   y1 = y0;
+            for (auto q : request.points) {
+                x0 = std::min(x0, q.x());
+                x1 = std::max(x1, q.x());
+                y0 = std::min(y0, q.y());
+                y1 = std::max(y1, q.y());
+            }
+            const double extent = std::max(x1 - x0, y1 - y0);
+            const double size = o.maximumSize > 0 ? o.maximumSize : o.minimumTarget;
+            if (x0 >= -180 && x1 <= 180 && y0 >= -90 && y1 <= 90 && extent <= 10 && size > 0 &&
+                size >= extent) {
+                report.warnings.push_back(
+                    "The coordinates lie within 180 by 90 and span " + formatNumber(extent) +
+                    " units while the requested cell size is " + formatNumber(size) +
+                    ": the input looks like longitude and latitude in degrees. Project it to "
+                    "metres or feet before meshing.");
+                if (events) {
+                    Event event;
+                    event.kind = EventKind::Diagnostic;
+                    event.severity = Severity::Warning;
+                    event.stage = "input";
+                    event.message = report.warnings.back();
+                    events->publish(std::move(event));
+                }
+            }
+        }
         // The lines the job would keep, against the request as given (before strips): steps of
         // the size field, and protected from Unified patches.
         std::vector<std::vector<Point2>> preview;
@@ -2009,6 +2059,29 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 fail("terrain_policy", "Invalid resolved footprint terrain tolerance.");
             return v;
         };
+        std::unordered_map<Coordinate, double, CoordinateHash> authoredHeights;
+        for (std::size_t i = 0; i < request.pointElevations.size(); ++i) {
+            work.tick();
+            const double height = request.pointElevations[i];
+            if (std::isnan(height))
+                continue;
+            if (!std::isfinite(height))
+                fail("source_height", "Authored height is infinite.");
+            auto [at, inserted] = authoredHeights.emplace(coordinate(request.points[i]), height);
+            if (!inserted && at->second != height)
+                fail("source_height_conflict",
+                     "Coincident source vertices have conflicting authored heights.");
+        }
+        auto elevation = [&](double x, double y) {
+            auto at = authoredHeights.find(coordinate({x, y}));
+            return at != authoredHeights.end() ? at->second
+                   : providers.elevation       ? providers.elevation(x, y)
+                                               : o.flatElevation;
+        };
+        // Patches are certified against the heights their cells are delivered with: authored
+        // heights first, then the provider's.
+        Providers planningProviders = providers;
+        planningProviders.elevation = elevation;
         const bool legacyRegions =
             o.patchRouting == PatchRouting::Legacy && !request.quadRegions.empty();
         FloorSize own;
@@ -2025,7 +2098,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         // the request as given (strip lines whole), the strips then keep clear of them.
         LegacyRegions legacy;
         if (legacyRegions && !inherited) {
-            const auto limits = patchLimits(request, providers, maximumSize, tolerance);
+            const auto limits = patchLimits(request, planningProviders, maximumSize, tolerance);
             const bool gate = terrain && o.terrainPolicy.mode == TerrainToleranceMode::TargetSize;
             legacy = placeLegacyRegions(request, maximumSize, own.nodes, own.h,
                                         gate ? &limits : nullptr, leakedPairs, work);
@@ -2036,7 +2109,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             // desktop's, is known; the expanded request is meshed with it (with the caller's floor
             // and nodes, for the terrain lines). A strip whose ring does not match its neighbors
             // is dropped and the job run again, as the desktop.
-            const auto limits = patchLimits(request, providers, maximumSize, tolerance);
+            const auto limits = patchLimits(request, planningProviders, maximumSize, tolerance);
             const std::vector<plan::PatchMesh> noPatches;
             std::set<std::size_t> leaked;
             for (int pass = 0;; ++pass) {
@@ -2065,25 +2138,6 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 return inner;
             }
         }
-        std::unordered_map<Coordinate, double, CoordinateHash> authoredHeights;
-        for (std::size_t i = 0; i < request.pointElevations.size(); ++i) {
-            work.tick();
-            const double height = request.pointElevations[i];
-            if (std::isnan(height))
-                continue;
-            if (!std::isfinite(height))
-                fail("source_height", "Authored height is infinite.");
-            auto [at, inserted] = authoredHeights.emplace(coordinate(request.points[i]), height);
-            if (!inserted && at->second != height)
-                fail("source_height_conflict",
-                     "Coincident source vertices have conflicting authored heights.");
-        }
-        auto elevation = [&](double x, double y) {
-            auto at = authoredHeights.find(coordinate({x, y}));
-            return at != authoredHeights.end() ? at->second
-                   : providers.elevation       ? providers.elevation(x, y)
-                                               : o.flatElevation;
-        };
         PreparedPatches planned;
         const bool planRequested = o.cells == CellPlan::AutomaticMixed ||
                                    !request.quadRegions.empty() || !request.fixedPatches.empty();
@@ -2091,7 +2145,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             publish(EventKind::Stage, "patch_planning", 2);
             const std::vector<std::vector<Point2>> noLines;
             planned = preparePatches(
-                request, providers, maximumSize, tolerance, work, 0,
+                request, planningProviders, maximumSize, tolerance, work, 0,
                 callerFloor && o.patchRouting == PatchRouting::Unified ? callerFloor->preview
                                                                       : noLines,
                 callerFloor ? callerFloor->legacy : nullptr);
@@ -2242,6 +2296,96 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 cavity.vertices.push_back(first[inputMap[found->second]]);
             }
             paths.push_back(std::move(cavity));
+        }
+        // A patch side that runs along a boundary or line segment between two of its vertices
+        // has its stations interpolated along that segment, a few ulps off it on a slanted one;
+        // left to the CDT they would zigzag across the segment's constraint. The segment is split
+        // at those stations, so the boundary and the patch share every edge there. A station
+        // exactly on the segment is left alone: the CDT splits the constraint at it already.
+        {
+            struct At {
+                std::size_t path, position;
+            };
+            std::unordered_map<Index, At> onPath;
+            for (std::size_t i = 0; i < deliveredPathCount; ++i) {
+                const auto &path = paths[i];
+                if (path.kind != PathKind::Outer && path.kind != PathKind::Hole &&
+                    path.kind != PathKind::Line)
+                    continue;
+                for (std::size_t k = 0; k < path.vertices.size(); ++k)
+                    onPath.emplace(path.vertices[k], At{i, k});
+            }
+            struct Split {
+                std::size_t path, segment;
+                double t;
+                Index vertex;
+            };
+            std::vector<Split> splits;
+            for (std::size_t i = 0; i < planned.patches.size() && !onPath.empty(); ++i) {
+                const auto &ring = paths[deliveredPathCount + i].vertices;
+                const std::size_t n = ring.size();
+                std::size_t firstMarked = n;
+                for (std::size_t k = 0; k < n && firstMarked == n; ++k)
+                    if (onPath.count(ring[k]))
+                        firstMarked = k;
+                if (firstMarked == n)
+                    continue;
+                for (std::size_t start = firstMarked, steps = 0; steps < n;) {
+                    std::size_t end = (start + 1) % n, run = 1;
+                    while (!onPath.count(ring[end])) {
+                        end = (end + 1) % n;
+                        ++run;
+                    }
+                    steps += run;
+                    const At &m1 = onPath.at(ring[start]), &m2 = onPath.at(ring[end]);
+                    const auto &path = paths[m1.path];
+                    const std::size_t count = path.vertices.size();
+                    const bool adjacent =
+                        run > 1 && m1.path == m2.path &&
+                        ((m1.position + 1) % count == m2.position ||
+                         (m2.position + 1) % count == m1.position) &&
+                        (path.closed || std::max(m1.position, m2.position) == std::min(m1.position, m2.position) + 1);
+                    if (adjacent) {
+                        const bool forward = (m1.position + 1) % count == m2.position;
+                        const std::size_t segment = forward ? m1.position : m2.position;
+                        const Point2 a = workingPoints[ring[start]], b = workingPoints[ring[end]],
+                                     d = b - a;
+                        const double len2 = Point2::dotProduct(d, d);
+                        double scale = 1;
+                        for (auto q : {a, b})
+                            scale = std::max({scale, std::abs(q.x()), std::abs(q.y())});
+                        for (std::size_t k = (start + 1) % n; k != end; k = (k + 1) % n) {
+                            work.tick();
+                            const Point2 p = workingPoints[ring[k]];
+                            const double t = len2 > 0 ? Point2::dotProduct(p - a, d) / len2 : -1;
+                            if (!(t > 0 && t < 1))
+                                break;
+                            const Point2 foot = a + d * t;
+                            if (std::hypot(foot.x() - p.x(), foot.y() - p.y()) > 1e-9 * scale)
+                                break;
+                            if (ConstrainedDelaunay::orientExact(a, b, p) != 0)
+                                splits.push_back({m1.path, segment, forward ? t : 1 - t, ring[k]});
+                        }
+                    }
+                    start = end;
+                }
+            }
+            std::sort(splits.begin(), splits.end(), [](const Split &a, const Split &b) {
+                return a.path != b.path         ? a.path < b.path
+                       : a.segment != b.segment ? a.segment > b.segment
+                                                : a.t < b.t;
+            });
+            for (std::size_t i = 0; i < splits.size();) {
+                std::size_t j = i;
+                std::vector<Index> inserted;
+                while (j < splits.size() && splits[j].path == splits[i].path &&
+                       splits[j].segment == splits[i].segment)
+                    inserted.push_back(splits[j++].vertex);
+                auto &vertices = paths[splits[i].path].vertices;
+                vertices.insert(vertices.begin() + splits[i].segment + 1, inserted.begin(),
+                                inserted.end());
+                i = j;
+            }
         }
         DomainIndex domain(workingPoints, paths, work);
         publish(EventKind::Stage, "constraints", 32);
@@ -2520,14 +2664,16 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         auto &mesh = result.mesh;
         mesh.metadata = request.metadata;
         mesh.labels = request.labels;
+        std::uint64_t nonfinite = 0;
+        Point2 firstNonfinite;
         for (int v = 0; v < outMap.size(); ++v) {
             work.tick();
             if (outMap[v] == missingIndex)
                 continue;
             const auto p = cdt.vertices()[v];
             const double z = elevation(p.x(), p.y());
-            if (!std::isfinite(z))
-                fail("elevation", "Elevation provider returned a nonfinite delivered height.");
+            if (!std::isfinite(z) && !nonfinite++)
+                firstNonfinite = p;
             const auto index = Index(mesh.vertices.size());
             outMap[v] = index;
             mesh.vertices.push_back({p.x(), p.y(), z});
@@ -2550,6 +2696,13 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 mesh.vertexMarkers.push_back(marker);
             }
         }
+        if (nonfinite)
+            fail("elevation", "Elevation provider returned a nonfinite delivered height at " +
+                                  std::to_string(nonfinite) + " of " +
+                                  std::to_string(mesh.vertices.size()) + " vertices, first at " +
+                                  formatPoint(firstNonfinite) +
+                                  ": the provider has no height there (a RasterSurface answers up "
+                                  "to one node spacing beyond its node extent).");
         std::vector<Edge> availableEdges;
         std::vector<Edge> patchBoundaries;
         std::vector<int> patchBoundaryOwners;
@@ -2593,7 +2746,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 local[v] = index;
                 const double z = elevation(point.x(), point.y());
                 if (!std::isfinite(z))
-                    fail("elevation", "Nonfinite mapped elevation.");
+                    fail("elevation", "Nonfinite mapped elevation at " + formatPoint(point) + ".");
                 mesh.vertices.push_back({point.x(), point.y(), z});
                 std::int64_t external;
                 std::int32_t marker = 0;
@@ -2712,6 +2865,20 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             if (report.examples.size() < 64)
                 report.examples.push_back({code, cell, measured, allowed});
         };
+        // Cells of regions and fixed patches that do not fit the terrain (fitTerrain false).
+        std::vector<char> terrainExempt;
+        for (std::size_t pi = 0; pi < planned.patches.size(); ++pi) {
+            const int region = planned.regions[pi];
+            const bool fits = region >= 0 && std::size_t(region) < request.quadRegions.size()
+                                  ? request.quadRegions[region].fitTerrain
+                                  : planned.patches[pi].fitTerrain;
+            if (fits)
+                continue;
+            if (terrainExempt.empty())
+                terrainExempt.assign(mesh.cells.size(), 0);
+            for (std::size_t j = 0; j < planned.patches[pi].quads.size(); ++j)
+                terrainExempt[patchCellBegins[pi] + j] = 1;
+        }
         for (Index i = 0; i < mesh.cells.size(); ++i) {
             work.tick();
             const auto &cell = mesh.cells[i];
@@ -2731,10 +2898,20 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             sizes[i] = h;
             if (o.minimumTarget > 0 && h < o.minimumTarget * (1 - 1e-9))
                 ++report.belowMinimum;
+            // A quad is as fine as its width, as plan::assessPlannedPatch judges it.
+            double nominal = h;
+            if (cell.count == 4) {
+                double side[4];
+                for (int k = 0; k < 4; ++k) {
+                    const auto e = p[(k + 1) % 4] - p[k];
+                    side[k] = std::hypot(e.x(), e.y());
+                }
+                nominal = std::min(h, std::min(.5 * (side[0] + side[2]), .5 * (side[1] + side[3])));
+            }
             const double cap = maximumSize(box(p, cell.count));
-            if (cap > 0 && h > cap * (1 + 1e-9)) {
+            if (cap > 0 && nominal > cap * (1 + 1e-9)) {
                 ++report.sizeConflicts;
-                example("size", i, h, cap);
+                example("size", i, nominal, cap);
             }
             for (int k = 0; k < cell.count; ++k) {
                 const auto e = p[(k + 1) % cell.count] - p[k];
@@ -2744,7 +2921,9 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                     example("edge", i, length, o.minimumEdge);
                 }
             }
-            if (terrain) {
+            if (terrain && !terrainExempt.empty() && terrainExempt[i])
+                ++report.terrainExempt;
+            else if (terrain) {
                 const double allowed = tolerance(box(p, cell.count));
                 double error = providers.terrainBound(p, z);
                 if (cell.count == 4) {
@@ -3076,10 +3255,149 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
     return result;
 }
 // One pass of the job: its attempts, each retry repairing or dropping the patch it blames.
+// A quad region's or fixed patch's corner meant to lie on a boundary or line and computed by the
+// caller as a point on that segment lands a few ulps off it on a slanted edge, and the exact
+// predicates then see a crossing or a sliver ("cdt: constraint crosses another constraint" on
+// 0.3.3, 2026-12-20). A corner within 1e-9 of the coordinate magnitude of an outer, hole or line
+// segment is moved onto it and the segment is split there, so both constraints share the vertex;
+// one that near a path vertex takes the vertex. A corner exactly on a segment is left to the CDT,
+// which splits the constraint at it. Returns the adjusted request, or nothing when no corner
+// moved; runPasses() trims the appended split points from inputVertexToOutput.
+static std::optional<JobRequest> snapCornersToPaths(const JobRequest &r)
+{
+    using namespace native_detail;
+    std::optional<JobRequest> out;
+    struct Split {
+        std::size_t path, segment;
+        double t;
+        Index vertex;
+    };
+    std::vector<Split> splits;
+    std::unordered_map<Coordinate, Index, CoordinateHash> added;
+    std::int64_t nextId = 0;
+    for (auto id : r.pointIds)
+        nextId = std::max(nextId, id);
+    auto adjusted = [&]() -> JobRequest & {
+        if (!out)
+            out = r;
+        return *out;
+    };
+    auto snappable = [](const Path &path) {
+        return path.kind == PathKind::Outer || path.kind == PathKind::Hole ||
+               path.kind == PathKind::Line;
+    };
+    auto tolerance = [](std::initializer_list<Point2> points) {
+        double m = 1;
+        for (auto p : points)
+            m = std::max({m, std::abs(p.x()), std::abs(p.y())});
+        return 1e-9 * m;
+    };
+    auto distance = [](Point2 a, Point2 b) { return std::hypot(a.x() - b.x(), a.y() - b.y()); };
+    auto snap = [&](Point2 p, Point2 *q) {
+        for (const auto &path : r.paths) {
+            if (!snappable(path))
+                continue;
+            for (auto v : path.vertices) {
+                const Point2 a = r.points[v];
+                if (a.x() == p.x() && a.y() == p.y())
+                    return false;
+                if (distance(a, p) <= tolerance({a, p})) {
+                    *q = a;
+                    return true;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < r.paths.size(); ++i) {
+            const auto &path = r.paths[i];
+            if (!snappable(path))
+                continue;
+            const std::size_t n = path.vertices.size(), segments = closedPath(path) ? n : n - 1;
+            for (std::size_t k = 0; k < segments; ++k) {
+                const Point2 a = r.points[path.vertices[k]],
+                             b = r.points[path.vertices[(k + 1) % n]], d = b - a;
+                const double len2 = Point2::dotProduct(d, d);
+                if (!(len2 > 0))
+                    continue;
+                const double t = Point2::dotProduct(p - a, d) / len2;
+                if (!(t > 0 && t < 1))
+                    continue;
+                const Point2 foot = a + d * t;
+                if (distance(foot, p) > tolerance({a, b, p}))
+                    continue;
+                if (ConstrainedDelaunay::orientExact(a, b, p) == 0)
+                    return false;
+                Index vertex;
+                auto found = added.find(coordinate(foot));
+                if (found != added.end())
+                    vertex = found->second;
+                else {
+                    auto &w = adjusted();
+                    vertex = Index(w.points.size());
+                    w.points.push_back(foot);
+                    if (!w.pointIds.empty())
+                        w.pointIds.push_back(++nextId);
+                    if (!w.pointMarkers.empty())
+                        w.pointMarkers.push_back(0);
+                    if (!w.pointElevations.empty())
+                        w.pointElevations.push_back(std::numeric_limits<double>::quiet_NaN());
+                    added.emplace(coordinate(foot), vertex);
+                    splits.push_back({i, k, t, vertex});
+                }
+                *q = foot;
+                return true;
+            }
+        }
+        return false;
+    };
+    for (std::size_t ri = 0; ri < r.quadRegions.size(); ++ri) {
+        const auto &region = r.quadRegions[ri];
+        if (region.isBackground || region.automaticCandidate)
+            continue;
+        for (int k = 0; k < region.ring.size(); ++k) {
+            Point2 q;
+            if (snap(region.ring[k], &q))
+                adjusted().quadRegions[ri].ring[k] = q;
+        }
+    }
+    for (std::size_t pi = 0; pi < r.fixedPatches.size(); ++pi) {
+        const auto &patch = r.fixedPatches[pi];
+        std::vector<char> seen(patch.xy.size(), 0);
+        for (auto edge : patch.boundarySegments)
+            for (int v : {edge.first, edge.second}) {
+                if (v < 0 || v >= patch.xy.size() || seen[v])
+                    continue;
+                seen[v] = 1;
+                Point2 q;
+                if (snap(patch.xy[v], &q))
+                    adjusted().fixedPatches[pi].xy[v] = q;
+            }
+    }
+    if (!out)
+        return out;
+    // Per path, later segments first so earlier insertions keep their positions; along one
+    // segment in order.
+    std::sort(splits.begin(), splits.end(), [](const Split &a, const Split &b) {
+        return a.path != b.path         ? a.path < b.path
+               : a.segment != b.segment ? a.segment > b.segment
+                                        : a.t < b.t;
+    });
+    for (std::size_t i = 0; i < splits.size();) {
+        std::size_t j = i;
+        std::vector<Index> inserted;
+        while (j < splits.size() && splits[j].path == splits[i].path &&
+               splits[j].segment == splits[i].segment)
+            inserted.push_back(splits[j++].vertex);
+        auto &vertices = out->paths[splits[i].path].vertices;
+        vertices.insert(vertices.begin() + splits[i].segment + 1, inserted.begin(), inserted.end());
+        i = j;
+    }
+    return out;
+}
 static JobResult runPasses(const JobRequest &original, const Providers &providers,
                            EventChannel *events, Pass *thisPass)
 {
-    const JobRequest *request = &original;
+    const auto snapped = snapCornersToPaths(original);
+    const JobRequest *request = snapped ? &*snapped : &original;
     std::optional<JobRequest> repaired;
     std::vector<plan::PatchDecision> history;
     std::set<PatchKey> leakedPairs;
@@ -3102,6 +3420,8 @@ static JobResult runPasses(const JobRequest &original, const Providers &provider
             for (auto &d : history)
                 if (result.report.planning.size() < 256)
                     result.report.planning.push_back(std::move(d));
+            if (result.inputVertexToOutput.size() > original.points.size())
+                result.inputVertexToOutput.resize(original.points.size());
             return result;
         }
         if (region == -2) {
@@ -3112,7 +3432,7 @@ static JobResult runPasses(const JobRequest &original, const Providers &provider
             continue;
         }
         if (!repaired)
-            repaired = original;
+            repaired = *request;
         plan::PatchDecision decision;
         decision.region = region;
         decision.reason = reason;

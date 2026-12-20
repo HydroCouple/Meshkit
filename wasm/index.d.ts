@@ -45,7 +45,10 @@ export interface MeshRequest {
    */
   quadRegions?: {ring: ArrayLike<number>; holes?: ArrayLike<number>[]; attribute?: number;
     mode?: "auto" | "mapped" | "submapped" | "free" | "trianglesOnly"; requireMapped?: boolean; isBackground?: boolean;
-    spacing?: number; tag?: string}[];
+    spacing?: number; tag?: string;
+    /** False leaves the region's cells out of the terrain tolerance (no refinement or repair against the terrain, counted
+     *  as `terrainExempt`): for a channel whose bed you set after meshing. Default true. */
+    fitTerrain?: boolean}[];
   /** Prebuilt quad patches (makeSweptPatch / makeBankPairPatch), inserted as given; refused with `cells: "triangles"`. */
   fixedPatches?: QuadPatch[];
   /**
@@ -113,6 +116,10 @@ export interface MeshReport {
   terrainLines: number; terrainLinesKept: number; terrainLinesDropped: number;
   belowMinimum: number; edgeConflicts: number; sizeConflicts: number; transitionConflicts: number;
   terrainConflicts: number; terrainUnknown: number; largestAdjacentRatio: number; largestTerrainRatio: number;
+  /** Cells of regions and fixed patches with `fitTerrain: false`, left out of the terrain check. */
+  terrainExempt: number;
+  /** Advisory notes that did not stop the job, e.g. coordinates that look like longitude and latitude in degrees. */
+  warnings: string[];
   sharedSides: number;
   /** Patch planning decisions: the region's tag (or "region:<index>"), why, and what it became. */
   planning: {source: string; reason: string; region: number; required: boolean;
@@ -135,7 +142,9 @@ export type MeshResult =
      labels: {id: number; name: string}[];
      metadata: {horizontalMetresPerUnit: number; verticalMetresPerUnit: number; crs: string; description: string}};
 /** A quad patch in local indices: vertices (flat XY), quads (four indices each), boundary segments (index pairs). */
-export interface QuadPatch {ok?: true; xy: ArrayLike<number>; quads: ArrayLike<number>; boundary: ArrayLike<number>; tag?: string}
+export interface QuadPatch {ok?: true; xy: ArrayLike<number>; quads: ArrayLike<number>; boundary: ArrayLike<number>; tag?: string;
+  /** As a fixed patch: false leaves its cells out of the terrain tolerance (see quadRegions). Default true. */
+  fitTerrain?: boolean}
 export type PatchResult = (QuadPatch & {ok: true}) | {ok: false; status: string; message: string};
 /** A node grid like `raster`: nodes west to east, then south to north; NaN heights unknown. */
 export interface TerrainGrid {columns: number; rows: number; x: number; y: number; dx: number; dy: number; heights: ArrayLike<number>}

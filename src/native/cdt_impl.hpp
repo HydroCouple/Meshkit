@@ -11,6 +11,7 @@
  */
 
 #pragma once
+#include <cstdio>
 #include "meshkit/cdt.hpp"
 #include "meshkit/coarseningqueue.hpp"
 #include "predicates.h"
@@ -913,7 +914,21 @@ bool BasicConstrainedDelaunay<Storage>::insertConstraintImpl(int a, int b, std::
         for (int guard = 0; guard < 10000000; ++guard) {
             const int p = m_tris[t].v[(e + 1) % 3], q = m_tris[t].v[(e + 2) % 3];
             if (m_tris[t].constrained[e]) {
-                m_errorMsg = Storage::message("cdt: constraint crosses another constraint");
+                // Both segments and, when they are not parallel, where they meet.
+                const Point &A = m_pts[a], &B = m_pts[b], &P = m_pts[p], &Q = m_pts[q];
+                const double dx1 = B.x() - A.x(), dy1 = B.y() - A.y(), dx2 = Q.x() - P.x(),
+                             dy2 = Q.y() - P.y(), den = dx1 * dy2 - dy1 * dx2;
+                char text[320];
+                int n = std::snprintf(text, sizeof text,
+                                      "cdt: constraint crosses another constraint: (%.10g, %.10g)-(%.10g, "
+                                      "%.10g) against (%.10g, %.10g)-(%.10g, %.10g)",
+                                      A.x(), A.y(), B.x(), B.y(), P.x(), P.y(), Q.x(), Q.y());
+                if (den != 0 && n > 0 && n < int(sizeof text)) {
+                    const double s = ((P.x() - A.x()) * dy2 - (P.y() - A.y()) * dx2) / den;
+                    std::snprintf(text + n, sizeof text - n, " near (%.10g, %.10g)", A.x() + s * dx1,
+                                  A.y() + s * dy1);
+                }
+                m_errorMsg = Storage::message(text);
                 return false;
             }
             crossed.append(std::make_pair(p, q));

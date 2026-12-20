@@ -83,6 +83,11 @@ struct QuadRegion {
     Vector<Point2> alignGuide; ///< Free: optional polyline the field aligns to (streets, channels).
     Vector<int> corners;       ///< Mapped: 4 ring vertex indices in ring order; empty = auto-pick.
     Text tag; ///< MeshTriangle::tag for every cell inside; empty = inherit region marker's.
+    /*! False exempts the region's cells from the job's terrain tolerance: the planner neither
+     *  refines nor repairs its patch against the terrain, and the job's audit counts its cells as
+     *  JobReport::terrainExempt instead of checking them. For a channel whose bed the caller sets
+     *  after meshing (a hydro-flattened lidar surface is not the bed). Default true. */
+    bool fitTerrain = true;
 };
 
 /**

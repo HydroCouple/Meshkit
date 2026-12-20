@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <numeric>
 #include <vector>
@@ -46,6 +47,17 @@ struct Box {
 bool on(Point2 p, Point2 a, Point2 b)
 {
     return Box::of(a, b).meets(Box::of(p, p)) && orient(a, b, p) == 0;
+}
+// Ten significant digits: enough to tell state-plane coordinates apart in a message.
+std::string formatNumber(double v)
+{
+    char text[32];
+    std::snprintf(text, sizeof text, "%.10g", v);
+    return text;
+}
+std::string formatPoint(Point2 p)
+{
+    return "(" + formatNumber(p.x()) + ", " + formatNumber(p.y()) + ")";
 }
 bool crossing(Point2 a, Point2 b, Point2 c, Point2 d)
 {
@@ -280,8 +292,22 @@ PatchAssessment assessPlannedPatch(const PatchMesh &patch, const PatchLimits &li
             limits.maximumSize ? limits.maximumSize({Point2(x0, y0), Point2(x1, y1)}) : 0;
         if (!std::isfinite(cap) || cap < 0)
             return fail("The footprint size bound is invalid.");
-        if (cap > 0 && std::sqrt(quality.area) > cap * (1 + 1e-9))
-            return fail("Mapped cell exceeds its footprint size limit.", true);
+        if (cap > 0) {
+            // A rectangular cell is as fine as its width: a 3:1 channel cell beside a fine zone
+            // is accepted when its width fits, where its equal-area side would not (feedback on
+            // 0.3.3, 2026-12-20). Its length is not bounded here.
+            double side[4];
+            for (int k = 0; k < 4; ++k)
+                side[k] = Line2(p[k], p[(k + 1) % 4]).length();
+            const double width = std::min(.5 * (side[0] + side[2]), .5 * (side[1] + side[3]));
+            const double nominal = std::min(std::sqrt(quality.area), width);
+            if (nominal > cap * (1 + 1e-9))
+                return fail(Text("Mapped cell %1 exceeds its footprint size limit: size %2, width "
+                                 "%3, limit %4.")
+                                .arg(i, formatNumber(std::sqrt(quality.area)))
+                                .arg(formatNumber(width), formatNumber(cap)),
+                            true);
+        }
         if (limits.terrainTolerance > 0 || limits.terrainToleranceForFootprint) {
             const double tolerance =
                 limits.terrainToleranceForFootprint
@@ -622,8 +648,12 @@ QuadPlan planQuadRegions(const Vector<QuadRegion> &regions, const QuadPlanningGe
                     }
                     for (int k = 0; k < ringSize(ring); ++k) {
                         work();
-                        if (crossing(s.a, s.b, ring[k], ring[(k + 1) % ringSize(ring)])) {
-                            conflict = "The patch crosses a protected boundary or line.";
+                        const Point2 c = ring[k], d = ring[(k + 1) % ringSize(ring)];
+                        if (crossing(s.a, s.b, c, d)) {
+                            conflict = Text("The patch crosses a protected boundary or line: "
+                                            "patch side %1-%2 against %3-%4.")
+                                           .arg(formatPoint(c), formatPoint(d))
+                                           .arg(formatPoint(s.a), formatPoint(s.b));
                             return;
                         }
                     }
@@ -742,6 +772,10 @@ QuadPlan planQuadRegions(const Vector<QuadRegion> &regions, const QuadPlanningGe
                     limits.alongSize = regions[ri].hAlong;
                     limits.acrossSize = regions[ri].hAcross;
                     limits.alongAngleDegrees = regions[ri].mappedAlongAngleDeg;
+                }
+                if (!regions[ri].fitTerrain) {
+                    limits.terrainTolerance = 0;
+                    limits.terrainToleranceForFootprint = nullptr;
                 }
                 for (std::uint64_t i = 0; i < cells; ++i)
                     work();

@@ -83,6 +83,21 @@ class MeshKitTests(unittest.TestCase):
         self.assertFalse(bad.report["complete"])
         self.assertEqual(len(bad.vertices),0)
 
+    def test_terrain_exemption_and_warnings(self):
+        r=request()
+        r["quad_regions"][0]["fit_terrain"]=False
+        r["options"].update(terrain_tolerance=.01)
+        y,x=np.mgrid[-4:25.,-4:25.]
+        data=dict(heights=(.01*x+.02*y).astype(np.float32),origin=[-4,-4],spacing=[1,1])
+        result=meshkit.run(r,raster=data)
+        self.assertTrue(result.report["complete"],result.report)
+        self.assertEqual(result.report["terrain_exempt"],result.report["quads"])
+        self.assertEqual(result.report["warnings"],[])
+        degrees=dict(points=np.array([[-75.7,40.],[-75.68,40.],[-75.68,40.01],[-75.7,40.01]]),
+                     paths=[dict(vertices=[0,1,2,3],kind="outer",closed=True)],
+                     options=dict(maximum_size=10.))
+        self.assertIn("longitude and latitude",meshkit.run(degrees).report["warnings"][0])
+
     def test_native_source_cleanup_with_heights(self):
         prepared=meshkit.prepare_sources([
             dict(id="domain",role="outer",xy=[[0.,0.],[10.,0.],[10.,10.],[0.,10.]]),

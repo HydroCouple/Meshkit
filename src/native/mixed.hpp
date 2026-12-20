@@ -284,7 +284,12 @@ inline PreparedPatches preparePatches(const JobRequest &r, const Providers &p,
         auto error = plan::validate(fixed);
         if (!error.empty())
             fail("fixed_patch", error);
-        const auto assessment = plan::assessPlannedPatch(fixed, options.limits);
+        auto limits = options.limits;
+        if (!fixed.fitTerrain) {
+            limits.terrainTolerance = 0;
+            limits.terrainToleranceForFootprint = nullptr;
+        }
+        const auto assessment = plan::assessPlannedPatch(fixed, limits);
         if (!assessment.ok)
             fail("fixed_patch", assessment.reason);
         out.patches.push_back(fixed);

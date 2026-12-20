@@ -73,8 +73,11 @@ public:
      * @brief Bilinearly interpolate the elevation at one XY point.
      * @param[in] x X in the grid's XY units.
      * @param[in] y Y in the grid's XY units.
-     * @return Elevation in Z units; NaN outside the closed node extent or for nonfinite input.
-     * A NaN supporting node gives NaN (an infinite one a nonfinite result).
+     * @return Elevation in Z units; NaN for nonfinite input and farther than one node spacing
+     * outside the node extent. Within that margin the outer node's value is held (the surface
+     * is clamped to its edge), the rule the desktop and WebAssembly samplers apply, so a mesh
+     * area that reaches the pixel extent of a raster, half a spacing past its node centres, is
+     * covered. A NaN supporting node gives NaN (an infinite one a nonfinite result).
      */
     double elevation(double x, double y) const;
     /**
@@ -86,7 +89,8 @@ public:
      * @param[in] triangle Three borrowed XY corners, counterclockwise; not retained.
      * @param[in] z Three borrowed corner elevations in Z units, in the same order.
      * @return valid with bound, witness and cells on success. Not valid when an input is
-     * nonfinite, the triangle's bounding box leaves the node extent, the triangle is not
+     * nonfinite, the triangle's bounding box leaves the node extent widened by one spacing
+     * (where elevation() holds the edge values; cells counts the margin cells), the triangle is not
      * strictly counterclockwise, the plane slope is nonfinite, an overlapped cell has a
      * nonfinite node, or no cell overlaps with nonzero area. resourceLimited (and not valid)
      * when the cell range exceeds RasterData::maximumCellsPerQuery.

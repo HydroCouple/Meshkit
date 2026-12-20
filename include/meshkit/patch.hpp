@@ -102,6 +102,9 @@ struct PatchMesh {
     /*! Interior lines emitted as MeshResult::boundaryEdges with their marker
      *  and tag, and bounding region tags like any constraint. */
     Vector<PatchLine> lines;
+    /*! For a patch given to the job as a fixed patch: false exempts its cells from the terrain
+     *  tolerance, as QuadRegion::fitTerrain does for a region. The generators leave it true. */
+    bool fitTerrain = true;
 };
 
 /*! \brief Input checks. Empty string = valid. */

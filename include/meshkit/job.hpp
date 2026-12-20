@@ -489,8 +489,16 @@ struct JobReport : OperationReport {
      * @brief Cells whose certified terrain bound exceeds their footprint tolerance.
      * @var terrainUnknown
      * @brief Cells whose terrain bound is unknown (nonfinite or negative).
+     * @var terrainExempt
+     * @brief Cells of regions and fixed patches with fitTerrain false, left out of the terrain
+     * check.
      */
-    std::uint64_t terrainConflicts = 0, terrainUnknown = 0;
+    std::uint64_t terrainConflicts = 0, terrainUnknown = 0, terrainExempt = 0;
+    /**
+     * @brief Advisory notes on the input that did not stop the job, in English; empty when
+     * there is none. Today: coordinates that look like longitude and latitude in degrees.
+     */
+    std::vector<std::string> warnings;
     /**
      * @var largestAdjacentRatio
      * @brief Largest nominal-size ratio over all shared sides; 1 when none was measured.

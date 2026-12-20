@@ -190,6 +190,7 @@ meshkit::plan::PatchMesh patchOf(const val& v)
     for (unsigned i = 0; i < b; i += 2)
         p.boundarySegments.push_back({int(boundedUnsigned(boundary[i], n - 1)), int(boundedUnsigned(boundary[i + 1], n - 1))});
     p.tag = stringOption(v, "tag");
+    p.fitTerrain = boolOption(v, "fitTerrain", true);
     return p;
 }
 
@@ -283,6 +284,10 @@ val reportObject(const meshkit::JobReport& r)
     out.set("transitionConflicts", static_cast<double>(r.transitionConflicts));
     out.set("terrainConflicts", static_cast<double>(r.terrainConflicts));
     out.set("terrainUnknown", static_cast<double>(r.terrainUnknown));
+    out.set("terrainExempt", static_cast<double>(r.terrainExempt));
+    val warnings = val::array();
+    for (const auto& w : r.warnings) warnings.call<void>("push", w);
+    out.set("warnings", warnings);
     out.set("largestAdjacentRatio", r.largestAdjacentRatio);
     out.set("largestTerrainRatio", r.largestTerrainRatio);
     out.set("sharedSides", static_cast<double>(r.sharedSides));
@@ -630,6 +635,7 @@ val generate(val input)
             q.isBackground = boolOption(r, "isBackground", false);
             q.spacing = finiteOption(r, "spacing", 0);
             q.tag = stringOption(r, "tag");
+            q.fitTerrain = boolOption(r, "fitTerrain", true);
             request.quadRegions.push_back(std::move(q));
         }
     }

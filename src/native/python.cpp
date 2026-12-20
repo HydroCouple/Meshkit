@@ -449,7 +449,7 @@ JobRequest request(PyObject *d)
     if (auto v = field(d, "quad_regions"))
         each(v, [&](PyObject *p) {
             keys(p, {"ring", "cells", "spacing", "h_along", "h_across", "along_angle_degrees",
-                     "aspect_max", "attribute", "tag", "corners", "holes"});
+                     "aspect_max", "attribute", "tag", "corners", "holes", "fit_terrain"});
             plan::QuadRegion q;
             auto ring = field(p, "ring");
             if (!ring)
@@ -470,6 +470,7 @@ JobRequest request(PyObject *d)
             REAL(p, "along_angle_degrees", q.mappedAlongAngleDeg);
             REAL(p, "aspect_max", q.aspectMax);
             INT(p, "attribute", q.attribute);
+            BOOL(p, "fit_terrain", q.fitTerrain);
             q.directionalSpacing = q.hAlong > 0 || q.hAcross > 0;
             if (auto value = field(p, "tag"))
                 q.tag = string(value);
@@ -591,6 +592,7 @@ PyObject *report(const JobReport &r)
     COUNT("transition_conflicts", r.transitionConflicts);
     COUNT("terrain_conflicts", r.terrainConflicts);
     COUNT("terrain_unknown", r.terrainUnknown);
+    COUNT("terrain_exempt", r.terrainExempt);
     COUNT("planned_patches", r.plannedPatches);
     COUNT("planning_retries", r.planningRetries);
     COUNT("shared_sides", r.sharedSides);
@@ -615,6 +617,12 @@ PyObject *report(const JobReport &r)
         checked(row.p && PyList_Append(examples.p, row.p) == 0);
     }
     checked(PyDict_SetItemString(d.p, "examples", examples.p) == 0);
+    Ref warnings(PyList_New(0));
+    for (const auto &w : r.warnings) {
+        Ref text(PyUnicode_FromString(w.c_str()));
+        checked(text.p && PyList_Append(warnings.p, text.p) == 0);
+    }
+    checked(PyDict_SetItemString(d.p, "warnings", warnings.p) == 0);
     const auto &o = r.resolvedOptions;
     Ref resolved(Py_BuildValue(
         "{s:s,s:d,s:d,s:d,s:d,s:d,s:d,s:i,s:i,s:O,s:O}", "cells",

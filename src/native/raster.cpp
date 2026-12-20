@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "meshkit/raster.hpp"
 #include "operation.hpp"
+#include <algorithm>
+#include <cmath>
 #include <stdexcept>
 namespace meshkit
 {
@@ -15,16 +17,23 @@ RasterSurface::RasterSurface(RasterData d)
         throw std::invalid_argument("Raster extent is not representable.");
     data_ = std::make_shared<const RasterData>(std::move(d));
 }
+// The edge rule shared with the desktop's TerrainErrorField::sampleAt and the WebAssembly line
+// ranking sampler: within one node spacing outside the node extent the outer node's value is held
+// (the surface is clamped to the edge), farther out there is no value. Node (i, j) is a pixel
+// centre, so this covers the outer half pixel and half a pixel past the pixel extent.
+static constexpr double kEdgeMargin = 1;
 double RasterSurface::elevation(double x, double y) const
 {
     const auto &d = *data_;
     const double u = (x - d.origin.x()) / d.xSpacing, v = (y - d.origin.y()) / d.ySpacing;
-    if (!std::isfinite(u) || !std::isfinite(v) || u < 0 || v < 0 || u > d.columns - 1 ||
-        v > d.rows - 1)
+    if (!std::isfinite(u) || !std::isfinite(v) || u < -kEdgeMargin || v < -kEdgeMargin ||
+        u > d.columns - 1 + kEdgeMargin || v > d.rows - 1 + kEdgeMargin)
         return std::numeric_limits<double>::quiet_NaN();
-    const auto i = std::min(std::uint32_t(u), d.columns - 2),
-               j = std::min(std::uint32_t(v), d.rows - 2);
-    const double a = u - i, b = v - j;
+    const double uc = std::clamp(u, 0., double(d.columns - 1)),
+                 vc = std::clamp(v, 0., double(d.rows - 1));
+    const auto i = std::min(std::uint32_t(uc), d.columns - 2),
+               j = std::min(std::uint32_t(vc), d.rows - 2);
+    const double a = uc - i, b = vc - j;
     const auto at = std::uint64_t(j) * d.columns + i;
     const double h00 = d.heights[at], h10 = d.heights[at + 1], h01 = d.heights[at + d.columns],
                  h11 = d.heights[at + d.columns + 1];
@@ -45,11 +54,19 @@ RasterQuery RasterSurface::query(const Point2 *p, const double *z) const
     }
     const double x0 = (minX - d.origin.x()) / d.xSpacing, x1 = (maxX - d.origin.x()) / d.xSpacing,
                  y0 = (minY - d.origin.y()) / d.ySpacing, y1 = (maxY - d.origin.y()) / d.ySpacing;
-    if (x0 < 0 || y0 < 0 || x1 > d.columns - 1 || y1 > d.rows - 1)
+    if (x0 < -kEdgeMargin || y0 < -kEdgeMargin || x1 > d.columns - 1 + kEdgeMargin ||
+        y1 > d.rows - 1 + kEdgeMargin)
         return out;
-    const int c0 = std::min(int(x0), int(d.columns) - 2),
-              c1 = std::min(int(x1), int(d.columns) - 2), r0 = std::min(int(y0), int(d.rows) - 2),
-              r1 = std::min(int(y1), int(d.rows) - 2);
+    // Cells -1 and columns - 1 (rows - 1) are the edge margins, one spacing wide, whose outer
+    // nodes repeat the inner ones: the clamped surface is their bilinear interpolant.
+    const int c0 = std::max(-1, int(std::floor(x0))),
+              c1 = std::min(int(std::floor(x1)), int(d.columns) - 1),
+              r0 = std::max(-1, int(std::floor(y0))),
+              r1 = std::min(int(std::floor(y1)), int(d.rows) - 1);
+    auto node = [&](int col, int row) {
+        return d.heights[std::uint64_t(std::clamp(row, 0, int(d.rows) - 1)) * d.columns +
+                         std::uint64_t(std::clamp(col, 0, int(d.columns) - 1))];
+    };
     if (std::uint64_t(c1 - c0 + 1) * std::uint64_t(r1 - r0 + 1) > d.maximumCellsPerQuery) {
         out.resourceLimited = true;
         return out;
@@ -102,9 +119,8 @@ RasterQuery RasterSurface::query(const Point2 *p, const double *z) const
             if (!(std::abs(area) > 0))
                 continue;
             ++out.cells;
-            const auto at = std::uint64_t(row) * d.columns + col;
-            const double h00 = d.heights[at], h10 = d.heights[at + 1],
-                         h01 = d.heights[at + d.columns], h11 = d.heights[at + d.columns + 1];
+            const double h00 = node(col, row), h10 = node(col + 1, row), h01 = node(col, row + 1),
+                         h11 = node(col + 1, row + 1);
             if (!std::isfinite(h00) || !std::isfinite(h10) || !std::isfinite(h01) ||
                 !std::isfinite(h11))
                 return out;

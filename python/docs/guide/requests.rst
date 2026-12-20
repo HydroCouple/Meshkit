@@ -371,6 +371,12 @@ quadrilaterals when ``cells`` is ``"mixed"``.
    * - ``tag``
      - ``""``
      - Text tag for the region's cells; empty inherits the region marker's.
+   * - ``fit_terrain``
+     - ``True``
+     - ``False`` leaves the region's cells out of ``terrain_tolerance``: the
+       planner neither refines nor repairs its patch against the terrain, and
+       the report counts them as ``terrain_exempt``. For a channel whose bed
+       you set after meshing, where the raster shows the water surface.
 
 Size field
 ----------
