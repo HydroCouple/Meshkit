@@ -56,6 +56,19 @@ The request
    * - ``size_field``
      - :class:`dict`
      - Sizes that grade away from the constraints; see `Size field`_.
+   * - ``size_zones``
+     - list of :class:`dict`
+     - Polygons with a maximum cell size inside; see `Size zones`_.
+   * - ``fixed_patches``
+     - list of :class:`dict`
+     - Quadrilateral patches inserted as given, from
+       :func:`meshkit.make_swept_patch` or :func:`meshkit.make_bank_pair_patch`;
+       see `Fixed patches`_.
+   * - ``strip_widths``
+     - sequence of float, one per path
+     - With ``"mixed"`` cells, a positive width on an open ``line`` path fills
+       a strip of that width along it with quadrilaterals (a conduit); 0 for
+       the other paths. Their shape follows ``strip_aspect``.
    * - ``region_seeds``
      - list of ``{"point": [x, y], "region": int}``
      - Assign a region number to the constrained area containing each point.
@@ -212,6 +225,36 @@ Options
    * - ``maximum_automatic_blocks``
      - ``4096``
      - Limit on automatic blocks.
+   * - ``lattice_spacing``
+     - ``0``
+     - Seed open areas with a hexagonal lattice of this spacing before
+       refinement, so their triangles start near-equilateral; 0 seeds nothing.
+       Inside a size zone the lattice is scaled to the zone's size.
+   * - ``strip_size_scale``
+     - ``1``
+     - Size bound over a strip's target cell size (1.22 under ``"legacy"``
+       routing).
+   * - ``strip_aspect``
+     - ``2``
+     - Cell shape of conduit and bank-pair strips, length over width, from 1
+       (squares) to 5. The size along the line still caps the length; the
+       planning decision says when it did.
+   * - ``corridor_stations``
+     - ``"arc_fraction"``
+     - Station placement of bank-pair strips. ``"arc_fraction"`` pairs the
+       banks by normalized arc length and keeps every bank vertex as a station
+       (0.3.3). ``"midline"`` cuts the corridor perpendicular to its midline at
+       ``strip_aspect`` times the local width over the rows, shortening the
+       cells where the midline turns by more than 15 degrees over one cell or
+       a bank chord would leave a bank vertex more than a tenth of the width
+       away; the planning decision records the shaping.
+   * - ``patch_routing``
+     - ``"unified"``
+     - ``"legacy"`` plans quadrilateral regions one at a time, as 0.2 did.
+   * - ``quads_between_breaklines``
+     - ``False``
+     - With a terrain raster, fill the ground between facing break-line pairs
+       (streets, ditches) with a bank-pair strip.
    * - ``limits``
      - see below
      - Resource limits.
@@ -413,3 +456,65 @@ the rate ``gradation``, with polygon overrides.
    * - ``terrain_regions``
      - none
      - Rows of the same form, used only by terrain footprint queries.
+
+A region or zone binds exactly: a footprint is capped where it meets the ring
+(outside its holes), not where it meets the ring's bounding box, so a concave,
+holed or diagonal region does not refine the ground around it, and a region
+narrower than a cell still binds the cells it crosses.
+
+Size zones
+----------
+
+Each entry in ``size_zones`` caps the nominal size of every cell that meets its
+polygon. A zone adds no constraint (give its outline as a path for that) and
+chooses no cell type: it only bounds the size, for triangles and quadrilaterals
+alike. Where zones overlap the smallest wins; outside them ``maximum_size``
+holds. With a ``size_field`` the zones also enter the field, so sizes grade
+into them at its ``gradation``. A zone below ``minimum_target`` is noted in
+``warnings``: the minimum target wins there. The report lists each zone under
+``zones``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 16 60
+
+   * - Key
+     - Default
+     - Meaning
+   * - ``ring``
+     - —
+     - **Required.** Outline as rows ``[x, y]`` or a float64 ``(N, 2)`` buffer.
+   * - ``maximum_size``
+     - —
+     - **Required.** Largest nominal cell size inside; positive.
+   * - ``holes``
+     - none
+     - Rings subtracted from the zone.
+   * - ``tag``
+     - ``""``
+     - Text carried into the report's ``zones`` entry.
+
+Fixed patches
+-------------
+
+``fixed_patches`` inserts quadrilateral patches exactly as given, under the
+usual mapped-cell checks (a cell passes a size bound by its equal-area side or
+its width; its length is reported, not judged). Build them with the module
+functions, which return the ``dict`` a fixed patch takes (``xy``, ``quads``,
+``boundary``, ``tag``, ``fit_terrain``) with ``ok`` true, or ``ok`` false and a
+``message``:
+
+* :func:`meshkit.make_swept_patch` takes ``centreline`` (rows ``[x, y]``),
+  ``width``, ``across`` (cells across), ``along`` (station spacing; 0 places
+  stations at the centreline's vertices), ``aspect`` (> 0 and at most 8 sets
+  the station spacing to ``aspect`` times the width over ``across``; ``along``
+  must then be 0) and ``tag``.
+* :func:`meshkit.make_bank_pair_patch` takes ``bank_a`` and ``bank_b`` (the two
+  bank polylines), ``across``, ``along``, ``aspect``, ``maximum_turn_degrees``
+  (default 15), ``bank_deviation`` (default a tenth of the local width) and
+  ``tag``. With ``along`` the stations are the banks' vertices paired by arc
+  fraction, subdivided to ``along``. With ``aspect`` the stations are midline
+  stations, as ``corridor_stations`` ``"midline"`` describes them, and the
+  result carries ``shaping``: ``stations``, ``turn_limited``,
+  ``deviation_limited``, ``requested_along``, ``shortest_along``,
+  ``mean_aspect`` and ``largest_turn_degrees``.

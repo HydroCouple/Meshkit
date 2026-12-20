@@ -587,6 +587,25 @@ void withConduitStrip()
     CHECK(result.report.stripsPlaced == 1 && result.report.terrainLinesKept == 2);
     CHECK(result.report.breaklineStrips == 0 && result.report.breaklineStripsDropped == 0);
 }
+// Midline stations through the job (JobOptions::corridorStations): the street's strip is accepted,
+// the decision records the shaping, and the cells keep the strip aspect; a larger aspect makes them
+// longer (the size beside the banks, 10, still caps them).
+void streetMidlineStations()
+{
+    auto r = street();
+    r.options.corridorStations = CorridorStations::Midline;
+    auto result = run(r, ground(trough));
+    CHECK(result.report.breaklineStrips == 1 && result.report.counts.quads > 0);
+    bool said = false;
+    for (const auto &d : result.report.planning)
+        said = said || std::string(d.reason).find("midline stations") != std::string::npos;
+    CHECK(said);
+    CHECK(result.report.largestQuadAspect <= r.options.stripAspect * 1.01);
+    r.options.stripAspect = 3;
+    auto longer = run(r, ground(trough));
+    CHECK(longer.report.largestQuadAspect > result.report.largestQuadAspect * 1.1);
+    CHECK(longer.report.largestQuadAspect <= 3.01);
+}
 int main()
 {
     try {
@@ -597,6 +616,7 @@ int main()
         selfAndPatch();
         patchesFirst();
         streetBetweenCurbs();
+        streetMidlineStations();
         elevationRule();
         notFacing();
         dropped();

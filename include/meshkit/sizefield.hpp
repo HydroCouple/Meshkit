@@ -138,8 +138,10 @@ public:
      * The box argument is in mesh XY units and is clamped to the grid. The minimum covers every
      * grid node that supports interpolation inside it (from the min pyramid when footprintBounds
      * was set, otherwise by scanning), raised to the area floor's size, then capped by every
-     * SizeFieldOptions::regions entry whose ring bounding box intersects the box
-     * (Box2::intersects()). Terrain-only regions are excluded; see minimumTerrainSizeInBox().
+     * SizeFieldOptions::regions entry the box really meets: its ring bounding box must intersect
+     * the box (Box2::intersects(), the index prefilter) and plan::regionMeetsBox() must hold for
+     * its ring and holes, so a zone caps nothing outside its outline even inside its bounding
+     * box. Terrain-only regions are excluded; see minimumTerrainSizeInBox().
      * @return Length in mesh XY units; 0 for an invalid field, a nonfinite box, or no bound.
      * Read-only; safe for concurrent calls on a completed field.
      */
@@ -297,7 +299,8 @@ private:
      * size floor.
      * @param[in] opt Borrowed sizing policy matching the active grid; terrainSizeAt is called
      * synchronously per center and may allocate/throw, with no callback retention. Region
-     * polygons use odd-even inclusion.
+     * polygons use odd-even inclusion, outside every hole, read from m_regionShapes (the first
+     * opt.regions.size() entries, in order, built before this call).
      * @param[in] stepDist Borrowed empty vector or a full rows*cols distance grid in mesh units;
      * unchanged. A finite step cone can suppress terrain refinement where
      * ht>=0.5*stepDistance-pitch.
@@ -343,13 +346,44 @@ private:
     };
     Vector<MinLevel> m_minLevels;
     double minimumSizeInBoxImpl(const Box2 &, bool includeTerrain) const;
+    /**
+     * @brief One ring of a region with, for a ring of more than 64 vertices, a y-binned edge
+     * index: about sqrt(n) bins over the ring's y extent, each listing (CSR: binStart, edges)
+     * the edges whose y range overlaps it. A box query visits the bins of the box's y range; the
+     * ray cast for the box centre visits the bin of centre.y, where every edge crossing that y
+     * is listed exactly once. Rings of 64 vertices or fewer leave the index empty and use the
+     * plain functions of regions.hpp.
+     */
+    struct IndexedRing {
+        Polygon ring;
+        double yMin = 0, yMax = 0, yStep = 1;
+        int bins = 0;          ///< 0 = no index (small ring).
+        Vector<int> binStart;  ///< bins + 1 offsets into edges.
+        Vector<int> edges;     ///< Edge i runs from ring[i] to ring[(i + 1) % n].
+    };
+    /// A region's geometry as the box queries and the grid build test it.
+    struct RegionShape {
+        IndexedRing ring;
+        Vector<IndexedRing> holes;
+    };
+    static IndexedRing indexRing(const Polygon &ring);
+    /// Whether a vertex lies in, or an edge meets, the normalized closed box (no interior test).
+    static bool edgesMeetBox(const IndexedRing &ring, const Box2 &normalizedBox);
+    static bool pointInRing(const IndexedRing &ring, const Point2 &p);
+    /// plan::regionMeetsBox() on the indexed geometry.
+    static bool regionMeetsBox(const RegionShape &shape, const Box2 &box);
+    /// plan::pointInRegion() on the indexed geometry.
+    static bool pointInRegion(const RegionShape &shape, const Point2 &p);
     struct RegionBound {
         Box2 box;
         double size = 0;
         int end = 0;
         bool terrainOnly = false;
+        int shape = -1; ///< Leaf: index into m_regionShapes; -1 on inner nodes.
     };
     Vector<RegionBound> m_regionBounds; ///< Preorder BVH; end skips a disjoint subtree.
+    /// regions entries (every one, in order, disabled ones included) then terrainRegions.
+    Vector<RegionShape> m_regionShapes;
     int m_cols = 0, m_rows = 0;
     double m_x0 = 0.0, m_y0 = 0.0; ///< center of cell (0, 0)
     double m_pitch = 0.0;

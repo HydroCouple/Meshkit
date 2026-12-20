@@ -48,6 +48,23 @@ test("a size field refines near a line and inside a region cap, and an invalid o
     return best;
   };
   const plain = mesh.runJob(square);
+  // A size zone caps the cells that meet its ring, not its bounding box, and the report audits it.
+  const zoned = mesh.runJob({...square, paths: [square.paths[0]], points: square.points.slice(0, 8), maximumSize: 25,
+    sizeZones: [{ring: [50,20, 80,50, 50,80, 20,50], maximumSize: 4, tag: "diamond"}]});
+  assert.ok(zoned.ok, zoned.message);
+  assert.equal(zoned.report.zones.length, 1);
+  assert.equal(zoned.report.zones[0].tag, "diamond");
+  assert.equal(zoned.report.zones[0].over, 0);
+  assert.ok(zoned.report.zones[0].cells > 50 && zoned.report.zones[0].largestSize <= 4.001, JSON.stringify(zoned.report.zones[0]));
+  let coarseCorner = 0;
+  for (let i = 0; i < zoned.triangles.length; i += 3) {
+    const p = zoned.xyz, a = zoned.triangles[i] * 3, b = zoned.triangles[i + 1] * 3, c = zoned.triangles[i + 2] * 3;
+    const cx = (p[a] + p[b] + p[c]) / 3, cy = (p[a + 1] + p[b + 1] + p[c + 1]) / 3;
+    const area = Math.abs((p[b] - p[a]) * (p[c + 1] - p[a + 1]) - (p[c] - p[a]) * (p[b + 1] - p[a + 1])) / 2;
+    if (cx > 20 && cx < 30 && cy > 20 && cy < 30 && Math.sqrt(area / 0.4330127) > 6) coarseCorner++;
+  }
+  assert.ok(coarseCorner > 0, "the bounding-box corner outside the diamond stays coarse");
+  assert.equal(mesh.runJob({...square, sizeZones: [{ring: [0,0, 1,1], maximumSize: 4}]}).ok, false);
   const graded = mesh.runJob({...square, sizeField: {nearSize: 2, gradation: 0.25}});
   assert.ok(plain.ok && graded.ok, graded.message);
   assert.ok(graded.triangles.length > 2 * plain.triangles.length, plain.triangles.length + " vs " + graded.triangles.length);
@@ -126,7 +143,29 @@ test("quad regions, fixed corridor patches, open blocks and planning decisions c
   const banks = mesh.makeBankPairPatch({bankA: [10,30, 90,30], bankB: [10,40, 90,42], across: 3, along: 10});
   assert.ok(banks.ok, banks.message);
   assert.equal(banks.quads.length / 4 % 3, 0);
+  assert.equal(banks.shaping.stations, 0, "arc-fraction stations report no shaping");
   assert.equal(mesh.makeSweptPatch({centreline: [0,0], width: 1, across: 1}).ok, false);
+  // Midline stations: cells aspect times the width over the rows long; a bend shortens them.
+  const bend = [];
+  for (let k = 0; k <= 16; k++) { const a = Math.PI * k / 16; bend.push(60 - 50 * Math.cos(a), 50 * Math.sin(a)); }
+  const inner = [];
+  for (let k = 0; k <= 16; k++) { const a = Math.PI * k / 16; inner.push(60 - 70 * Math.cos(a), 70 * Math.sin(a)); }
+  // Cells 3 x 20 / 4 = 15 long turn 15 / 60 rad = 14.3 degrees on this bend, under the default 15; a 10 degree limit binds.
+  const shaped = mesh.makeBankPairPatch({bankA: bend, bankB: inner, across: 4, aspect: 3, maximumTurnDegrees: 10});
+  assert.ok(shaped.ok, shaped.message);
+  assert.ok(shaped.shaping.stations > 4 && shaped.shaping.turnLimited > 0, JSON.stringify(shaped.shaping));
+  assert.ok(shaped.shaping.largestTurnDegrees <= 10.5, "bend rule holds the turn per cell");
+  const relaxed = mesh.makeBankPairPatch({bankA: bend, bankB: inner, across: 4, aspect: 3});
+  assert.ok(relaxed.ok && relaxed.shaping.stations < shaped.shaping.stations, "the default limit places fewer stations");
+  assert.equal(mesh.makeBankPairPatch({bankA: bend, bankB: inner, across: 4, aspect: 3, along: 5}).ok, false, "along and aspect together are refused");
+  // A rectangular fixed patch (cells 5 wide, 16 long) passes strict sizing at 5 by its width; its length is reported.
+  const channel = mesh.makeBankPairPatch({bankA: [10,45, 90,45], bankB: [10,55, 90,55], across: 2, along: 16});
+  assert.ok(channel.ok, channel.message);
+  assert.equal(channel.quads.length / 4, 10);
+  const strict = mesh.runJob({...square, options: {cells: "automaticMixed", strictSizing: true}, maximumSize: 5, fixedPatches: [channel]});
+  assert.ok(strict.ok, strict.message);
+  assert.equal(strict.report.sizeConflicts, 0);
+  assert.ok(Math.abs(strict.report.largestQuadAspect - 3.2) < 1e-6 && Math.abs(strict.report.largestQuadLengthRatio - 3.2) < 1e-6, "quad shape reported");
   // Automatic open blocks plan quads in open ground large enough for a block at the bounded size.
   const open = {points: [0,0, 400,0, 400,400, 0,400], paths: [{kind:0,marker:1,vertices:[0,1,2,3]}], maximumSize: 10};
   const blocks = mesh.runJob({...open, options: {cells: "automaticMixed", automaticBlocks: true, strictSizing: false}});
@@ -330,6 +369,13 @@ test("quads between facing terrain lines: a street between its curbs on a raster
     raster: {columns: 201, rows: 101, x: 0, y: 0, dx: 1, dy: 1, heights}, terrainLines: [curb(44), curb(52)]};
   const options = {cells: "automaticMixed", minimumTarget: 2, strictSizing: false};
   const strip = mesh.runJob({...street, options: {...options, quadsBetweenBreaklines: true}});
+  const longer = mesh.runJob({...street, options: {...options, quadsBetweenBreaklines: true, stripAspect: 3}});
+  assert.ok(longer.ok, longer.message);
+  assert.ok(longer.report.largestQuadAspect > strip.report.largestQuadAspect, "stripAspect lengthens bank-pair cells");
+  const midline = mesh.runJob({...street, options: {...options, quadsBetweenBreaklines: true, corridorStations: "midline"}});
+  assert.ok(midline.ok, midline.message);
+  assert.ok(midline.report.planning.some((d) => d.reason.includes("midline stations")), "the decision records the shaping");
+  assert.equal(mesh.runJob({...street, options: {...options, stripAspect: 9}}).ok, false);
   assert.ok(strip.ok, strip.message);
   assert.deepEqual([strip.report.breaklineStrips, strip.report.breaklineStripsDropped, strip.quads.length / 4], [1, 0, 34]);
   assert.ok(strip.report.planning.some((d) => d.source === "terrain bank pair" && d.disposition === "accepted"));

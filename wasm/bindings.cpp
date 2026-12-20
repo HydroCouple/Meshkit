@@ -83,6 +83,11 @@ void applyOptions(meshkit::JobOptions& o, const val& options)
     o.terrainTolerance = finiteOption(options, "terrainTolerance", o.terrainTolerance);
     o.latticeSpacing = finiteOption(options, "latticeSpacing", o.latticeSpacing);
     o.stripSizeScale = finiteOption(options, "stripSizeScale", o.stripSizeScale);
+    o.stripAspect = finiteOption(options, "stripAspect", o.stripAspect);
+    const auto stations = stringOption(options, "corridorStations");
+    if (stations == "midline") o.corridorStations = meshkit::CorridorStations::Midline;
+    else if (stations == "arcFraction" || stations.empty()) o.corridorStations = meshkit::CorridorStations::ArcFraction;
+    else throw std::invalid_argument("Unknown corridorStations " + stations);
     o.minimumTerrainLineLength = finiteOption(options, "minimumTerrainLineLength", o.minimumTerrainLineLength);
     if (has(options, "terrainPolicy")) {
         // The desktop's tolerance rule: constant, or scaled with the footprint's target size.
@@ -212,6 +217,7 @@ val sweptPatch(val input)
         p.width = finiteOption(input, "width", 0);
         p.across = intOption(input, "across", 0, 1, 100000);
         p.along = finiteOption(input, "along", 0);
+        p.aspect = finiteOption(input, "aspect", 0);
         p.tag = stringOption(input, "tag");
         if (const auto e = meshkit::plan::validate(p); !e.empty()) return failureObject(e);
         meshkit::plan::Text err;
@@ -230,11 +236,25 @@ val bankPairPatch(val input)
         p.bankB = pointsOf(input["bankB"], 2, "A corridor bank");
         p.across = intOption(input, "across", 0, 1, 100000);
         p.along = finiteOption(input, "along", 0);
+        p.aspect = finiteOption(input, "aspect", 0);
+        p.maximumTurnDegrees = finiteOption(input, "maximumTurnDegrees", p.maximumTurnDegrees);
+        p.bankDeviation = finiteOption(input, "bankDeviation", 0);
         p.tag = stringOption(input, "tag");
         meshkit::plan::Text err;
-        const auto patch = meshkit::plan::makeBankPairPatch(p, &err);
+        meshkit::plan::BankPairShaping shaping;
+        const auto patch = meshkit::plan::makeBankPairPatch(p, &err, &shaping);
         if (!err.empty()) return failureObject(err);
-        return patchObject(patch);
+        val out = patchObject(patch);
+        val s = val::object();
+        s.set("stations", shaping.stations);
+        s.set("turnLimited", shaping.turnLimited);
+        s.set("deviationLimited", shaping.deviationLimited);
+        s.set("requestedAlong", shaping.requestedAlong);
+        s.set("shortestAlong", shaping.shortestAlong);
+        s.set("meanAspect", shaping.meanAspect);
+        s.set("largestTurnDegrees", shaping.largestTurnDegrees);
+        out.set("shaping", s);
+        return out;
     } catch (const std::exception& e) { return failureObject(e.what()); }
 }
 
@@ -290,6 +310,19 @@ val reportObject(const meshkit::JobReport& r)
     out.set("warnings", warnings);
     out.set("largestAdjacentRatio", r.largestAdjacentRatio);
     out.set("largestTerrainRatio", r.largestTerrainRatio);
+    out.set("largestQuadAspect", r.largestQuadAspect);
+    out.set("largestQuadLengthRatio", r.largestQuadLengthRatio);
+    val zones = val::array();
+    for (const auto& z : r.zones) {
+        val e = val::object();
+        e.set("tag", z.tag);
+        e.set("maximumSize", z.maximumSize);
+        e.set("largestSize", z.largestSize);
+        e.set("cells", static_cast<double>(z.cells));
+        e.set("over", static_cast<double>(z.over));
+        zones.call<void>("push", e);
+    }
+    out.set("zones", zones);
     out.set("sharedSides", static_cast<double>(r.sharedSides));
     val planning = val::array();
     for (const auto& d : r.planning) {
@@ -634,6 +667,17 @@ val generate(val input)
             q.requireMapped = boolOption(r, "requireMapped", false);
             q.isBackground = boolOption(r, "isBackground", false);
             q.spacing = finiteOption(r, "spacing", 0);
+            q.hAlong = finiteOption(r, "hAlong", 0);
+            q.hAcross = finiteOption(r, "hAcross", 0);
+            q.mappedAlongAngleDeg = finiteOption(r, "alongAngleDegrees", 0);
+            q.directionalSpacing = q.hAlong > 0 || q.hAcross > 0;
+            q.aspectMax = finiteOption(r, "aspectMax", -1);
+            if (has(r, "corners")) {
+                const val corners = r["corners"];
+                const auto c = boundedUnsigned(corners["length"], 4);
+                if (c != 4) throw std::invalid_argument("Quad region corners need four ring vertex indices");
+                for (unsigned k = 0; k < 4; ++k) q.corners.push_back(int(boundedUnsigned(corners[k], 4000000)));
+            }
             q.tag = stringOption(r, "tag");
             q.fitTerrain = boolOption(r, "fitTerrain", true);
             request.quadRegions.push_back(std::move(q));
@@ -643,6 +687,24 @@ val generate(val input)
         const val patches = input["fixedPatches"];
         const auto n = boundedUnsigned(patches["length"], 100000);
         for (unsigned i = 0; i < n; ++i) request.fixedPatches.push_back(patchOf(patches[i]));
+    }
+    if (has(input, "sizeZones")) {
+        // Size zones: a polygon (flat XY) with holes and the largest nominal cell size inside.
+        const val zones = input["sizeZones"];
+        const auto n = boundedUnsigned(zones["length"], 100000);
+        for (unsigned i = 0; i < n; ++i) {
+            const val z = zones[i];
+            meshkit::SizeZone zone;
+            zone.ring = meshkit::plan::Polygon(pointsOf(z["ring"], 3, "A size zone ring"));
+            if (has(z, "holes")) {
+                const val holes = z["holes"];
+                const auto h = boundedUnsigned(holes["length"], 100000);
+                for (unsigned k = 0; k < h; ++k) zone.holes.push_back(meshkit::plan::Polygon(pointsOf(holes[k], 3, "A size zone hole")));
+            }
+            zone.maximumSize = finiteOption(z, "maximumSize", 0);
+            zone.tag = stringOption(z, "tag");
+            request.sizeZones.push_back(std::move(zone));
+        }
     }
     // Terrain break lines (extractTerrainLines / rankTerrainLines): the job keeps what clears the
     // other constraints as alignment-only edges.

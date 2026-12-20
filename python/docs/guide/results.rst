@@ -90,6 +90,14 @@ other fields explain the outcome.
        established, or were left out by ``fit_terrain``.
    * - ``largest_adjacent_ratio``, ``largest_terrain_ratio``
      - Worst measured values.
+   * - ``largest_quad_aspect``, ``largest_quad_length_ratio``
+     - Quadrilaterals: the largest length over width, and the largest length
+       over the size bound at the cell (a quadrilateral's nominal size for the
+       audit is its width). 0 without quadrilaterals.
+   * - ``zones``
+     - One ``dict`` per ``size_zones`` entry, in order: ``tag``,
+       ``maximum_size``, ``cells`` that meet the zone, their ``largest_size``
+       and how many are ``over`` the zone's maximum.
    * - ``planned_patches``, ``planning_retries``, ``shared_sides``
      - Quadrilateral planning outcome.
    * - ``planning``

@@ -1,5 +1,6 @@
 #include "meshkit/sizefield.hpp"
 #include "meshkit/cdt.hpp"
+#include "meshkit/regions.hpp"
 /**
  * @file      sizefield.cpp
  * @brief     Graded element sizing for Delaunay refinement
@@ -141,34 +142,156 @@ void chamferRelax(Vector<float> &v, int cols, int rows, float w1, float w2)
 }
 
 /**
- * @brief Test polygon membership with a horizontal odd-even crossing rule.
- * @param[in] ring Borrowed finite polygon corners in common planar units, unchanged; explicitly
- * repeated closing corner is optional because the last-to-first segment is always included.
- * @param[in] x Finite query x in the same units.
- * @param[in] y Finite query y in the same units.
- * @return Crossing parity, false for empty rings. Boundary inclusion follows strict crossing
- * comparisons and is not uniformly edge-inclusive; no tolerance, topology/convexity validation
- * or geometry repair. Requires representable interpolation arithmetic, no allocation or state
- * mutation.
- *
- * @details Odd-even point-in-ring on a closed or open ring.
+ * @brief Whether segment ab meets the normalized closed box (Liang-Barsky; a point box included).
+ * @param[in] a Borrowed finite first endpoint, unchanged.
+ * @param[in] b Borrowed finite second endpoint, unchanged.
+ * @param[in] box Borrowed normalized box in the same units; zero width or height is allowed.
+ * @return True when some point of the segment lies in the closed box; boundaries count. Same
+ * rule as plan::ringMeetsBox() applies per edge. No allocation or mutation.
  */
-bool pointInRing(const Polygon &ring, double x, double y)
+bool segmentMeetsBox(const Point2 &a, const Point2 &b, const Box2 &box)
 {
-    bool inside = false;
+    const double dx = b.x() - a.x(), dy = b.y() - a.y();
+    const double p[4] = {-dx, dx, -dy, dy};
+    const double q[4] = {a.x() - box.left(), box.right() - a.x(), a.y() - box.top(),
+                         box.bottom() - a.y()};
+    double t0 = 0, t1 = 1;
+    for (int k = 0; k < 4; ++k) {
+        if (p[k] == 0) {
+            if (q[k] < 0)
+                return false;
+            continue;
+        }
+        const double t = q[k] / p[k];
+        if (p[k] < 0)
+            t0 = std::max(t0, t);
+        else
+            t1 = std::min(t1, t);
+    }
+    return t0 <= t1;
+}
+
+} // namespace
+
+// ── Indexed region geometry ────────────────────────────────────────────────
+
+SizeField::IndexedRing SizeField::indexRing(const Polygon &ring)
+{
+    IndexedRing out;
+    out.ring = ring;
     const int n = ring.size();
-    for (int i = 0, j = n - 1; i < n; j = i++) {
-        const Point2 &a = ring[i], &b = ring[j];
-        if ((a.y() > y) != (b.y() > y)) {
-            const double xi = a.x() + (y - a.y()) * (b.x() - a.x()) / (b.y() - a.y());
-            if (x < xi)
+    if (n <= 64)
+        return out;
+    double yMin = ring[0].y(), yMax = yMin;
+    for (const Point2 &p : ring) {
+        if (!std::isfinite(p.x()) || !std::isfinite(p.y()))
+            return out; // the plain functions take non-finite input as they always did
+        yMin = std::min(yMin, p.y());
+        yMax = std::max(yMax, p.y());
+    }
+    const int bins = std::max(1, int(std::sqrt(double(n))));
+    const double step = (yMax - yMin) / bins;
+    if (!(step > 0) || !std::isfinite(step))
+        return out; // flat ring: nothing to bin
+    out.yMin = yMin;
+    out.yMax = yMax;
+    out.yStep = step;
+    out.bins = bins;
+    auto binOf = [&](double y) {
+        return std::clamp(int((std::clamp(y, yMin, yMax) - yMin) / step), 0, bins - 1);
+    };
+    out.binStart.fill(0, bins + 1);
+    for (int i = 0; i < n; ++i) {
+        const Point2 &a = ring[i], &b = ring[(i + 1) % n];
+        const int lo = binOf(std::min(a.y(), b.y())), hi = binOf(std::max(a.y(), b.y()));
+        for (int k = lo; k <= hi; ++k)
+            ++out.binStart[k + 1];
+    }
+    for (int k = 0; k < bins; ++k)
+        out.binStart[k + 1] += out.binStart[k];
+    out.edges.resize(out.binStart[bins]);
+    Vector<int> cursor = out.binStart;
+    for (int i = 0; i < n; ++i) {
+        const Point2 &a = ring[i], &b = ring[(i + 1) % n];
+        const int lo = binOf(std::min(a.y(), b.y())), hi = binOf(std::max(a.y(), b.y()));
+        for (int k = lo; k <= hi; ++k)
+            out.edges[cursor[k]++] = i;
+    }
+    return out;
+}
+
+bool SizeField::edgesMeetBox(const IndexedRing &r, const Box2 &b)
+{
+    const Polygon &ring = r.ring;
+    const int n = ring.size();
+    if (n < 3)
+        return false;
+    if (r.bins == 0) {
+        for (int i = 0, j = n - 1; i < n; j = i++)
+            if (b.contains(ring[i]) || segmentMeetsBox(ring[j], ring[i], b))
+                return true;
+        return false;
+    }
+    if (b.bottom() < r.yMin || b.top() > r.yMax)
+        return false;
+    auto binOf = [&](double y) {
+        return std::clamp(int((std::clamp(y, r.yMin, r.yMax) - r.yMin) / r.yStep), 0,
+                          r.bins - 1);
+    };
+    const int lo = binOf(b.top()), hi = binOf(b.bottom());
+    for (int k = lo; k <= hi; ++k)
+        for (int e = r.binStart[k]; e < r.binStart[k + 1]; ++e) {
+            const int i = r.edges[e];
+            if (b.contains(ring[i]) || segmentMeetsBox(ring[i], ring[(i + 1) % n], b))
+                return true;
+        }
+    return false;
+}
+
+bool SizeField::pointInRing(const IndexedRing &r, const Point2 &p)
+{
+    const Polygon &ring = r.ring;
+    const int n = ring.size();
+    if (n < 3)
+        return false;
+    if (r.bins == 0)
+        return plan::pointInRing(ring, p);
+    if (p.y() < r.yMin || p.y() > r.yMax)
+        return false;
+    const int k = std::clamp(int((p.y() - r.yMin) / r.yStep), 0, r.bins - 1);
+    bool inside = false;
+    for (int e = r.binStart[k]; e < r.binStart[k + 1]; ++e) {
+        const Point2 &a = ring[r.edges[e]], &b = ring[(r.edges[e] + 1) % n];
+        if ((a.y() > p.y()) != (b.y() > p.y())) {
+            const double x = a.x() + (p.y() - a.y()) * (b.x() - a.x()) / (b.y() - a.y());
+            if (p.x() < x)
                 inside = !inside;
         }
     }
     return inside;
 }
 
-} // namespace
+bool SizeField::regionMeetsBox(const RegionShape &shape, const Box2 &box)
+{
+    const Box2 b = box.normalized();
+    if (!edgesMeetBox(shape.ring, b) && !pointInRing(shape.ring, b.center()))
+        return false;
+    // A box wholly inside a hole (centre in it, no hole edge meeting it) is not capped.
+    for (const IndexedRing &hole : shape.holes)
+        if (hole.ring.size() >= 3 && pointInRing(hole, b.center()) && !edgesMeetBox(hole, b))
+            return false;
+    return true;
+}
+
+bool SizeField::pointInRegion(const RegionShape &shape, const Point2 &p)
+{
+    if (!pointInRing(shape.ring, p))
+        return false;
+    for (const IndexedRing &hole : shape.holes)
+        if (pointInRing(hole, p))
+            return false;
+    return true;
+}
 
 bool SizeField::build(const Box2 &bbox, const Vector<ConstraintSegment> &segs,
                       const Vector<Vector<Point2>> &rings, const Vector<SteinerPoint> &pts,
@@ -179,6 +302,7 @@ bool SizeField::build(const Box2 &bbox, const Vector<ConstraintSegment> &segs,
     m_h.clear();
     m_minLevels.clear();
     m_regionBounds.clear();
+    m_regionShapes.clear();
 
     int cols = 0, rows = 0;
     if (!gridLayout(bbox, opt, cols, rows, m_pitch, m_x0, m_y0))
@@ -223,26 +347,47 @@ bool SizeField::build(const Box2 &bbox, const Vector<ConstraintSegment> &segs,
                      static_cast<float>(m_pitch * 1.41421356237309515));
     }
 
+    // ── Region geometry, indexed once for the grid build and every box query ──
+    {
+        auto shapeOf = [](const SizeFieldOptions::Region &region) {
+            RegionShape shape;
+            shape.ring = indexRing(region.ring);
+            for (const Polygon &hole : region.holes)
+                shape.holes.append(indexRing(hole));
+            return shape;
+        };
+        m_regionShapes.reserve(opt.regions.size() + opt.terrainRegions.size());
+        for (const auto &region : opt.regions)
+            m_regionShapes.append(shapeOf(region));
+        for (const auto &region : opt.terrainRegions)
+            m_regionShapes.append(shapeOf(region));
+    }
+
     // ── Combined, gradation-limited size grid (overhaul Stage 2) ──────────
     buildSizeGrid(opt, stepDist);
     {
         Vector<RegionBound> regions;
-        for (const auto &region : opt.regions)
+        for (int i = 0; i < opt.regions.size(); ++i) {
+            const auto &region = opt.regions[i];
             if (region.h > 0)
                 regions.append(
                     {region.ring.boundingRect(),
-                     std::max(region.h, std::sqrt(std::max(0., m_floor) / 0.4330127018922193)), 0});
-        for (const auto &region : opt.terrainRegions) {
+                     std::max(region.h, std::sqrt(std::max(0., m_floor) / 0.4330127018922193)), 0,
+                     false, i});
+        }
+        for (int i = 0; i < opt.terrainRegions.size(); ++i) {
+            const auto &region = opt.terrainRegions[i];
             if (!(region.h > 0) || !std::isfinite(region.h))
                 return false;
-            regions.append({region.ring.boundingRect(), region.h, 0, true});
+            regions.append(
+                {region.ring.boundingRect(), region.h, 0, true, int(opt.regions.size()) + i});
         }
         auto indexRegions = [&](auto &&self, int begin, int end) -> void {
             const int node = m_regionBounds.size();
             Box2 bounds = regions[begin].box;
             for (int i = begin + 1; i < end; ++i)
                 bounds = bounds.united(regions[i].box);
-            m_regionBounds.append({bounds, 0, 0});
+            m_regionBounds.append({bounds, 0, 0, false, -1});
             if (end - begin <= 4) {
                 for (int i = begin; i < end; ++i) {
                     auto leaf = regions[i];
@@ -338,14 +483,17 @@ double SizeField::minimumSizeInBoxImpl(const Box2 &box, bool includeTerrain) con
         bound = std::max(bound, floor);
 
     // Even a source narrower than the sampling grid must constrain the result.
-    // Source bboxes deliberately overestimate the affected footprint.
+    // The bounding-box tree only prefilters; a leaf binds where the box really
+    // meets its ring (outside the holes), so an L-shaped or diagonal zone caps
+    // nothing in the rest of its bounding box.
     for (int i = 0; i < m_regionBounds.size();) {
         const auto &region = m_regionBounds[i];
         if (!region.box.intersects(box)) {
             i = region.end;
             continue;
         }
-        if (region.size > 0 && (includeTerrain || !region.terrainOnly))
+        if (region.size > 0 && (includeTerrain || !region.terrainOnly) &&
+            regionMeetsBox(m_regionShapes[region.shape], box))
             bound = bound > 0 ? std::min(bound, region.size) : region.size;
         ++i;
     }
@@ -375,7 +523,8 @@ void SizeField::buildSizeGrid(const SizeFieldOptions &opt, const Vector<float> &
                 const SizeFieldOptions::Region &rg = opt.regions[k];
                 if (!(rg.h > 0.0) || !regionBox[k].contains(gx, gy))
                     continue;
-                if (pointInRing(rg.ring, gx, gy))
+                // Inside the ring and outside every hole.
+                if (pointInRegion(m_regionShapes[k], {gx, gy}))
                     h = std::min(h, rg.h);
             }
             if (hMax > 0.0)

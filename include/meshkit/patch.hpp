@@ -84,10 +84,13 @@ struct BankPairPatch {
      *  most 8) selects midline stations: the corridor's midline is traced between the banks,
      *  each station is a cross line perpendicular to it that meets both banks (so stations are
      *  paired by projection, not by arc fraction), interior rows divide the cross line evenly,
-     *  and the cells are aspect × local width / across long, shortened where the midline turns
-     *  by more than #maximumTurnDegrees over one cell or where a bank chord would leave a bank
+     *  and the cells are aspect × local width / across long (the target is scaled by at most
+     *  half a cell so whole cells fit between the ends), shortened where the midline turns by
+     *  more than #maximumTurnDegrees over one cell or where a bank chord would leave a bank
      *  vertex more than #bankDeviation away. The bank ends stay exact; bank vertices between
-     *  stations are no longer patch vertices. \c along must then be 0. */
+     *  stations are no longer patch vertices. A bend too tight for the cells (or a sharp bank
+     *  corner) is reported as an error rather than meshed with folded cells. \c along must then
+     *  be 0. */
     double aspect = 0.0;
     /// Midline stations: the largest turn of the midline across one cell, degrees in (0, 90];
     /// default 15 (one cell turns the flow by no more than this).

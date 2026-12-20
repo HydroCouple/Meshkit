@@ -154,6 +154,49 @@ class MeshKitTests(unittest.TestCase):
         self.assertEqual(len(result.vertices),0)
         self.assertTrue(job.done)
 
+    def test_size_zones_strips_and_patch_builders(self):
+        # A diamond zone caps the cells that meet it, not its bounding box; the report audits it.
+        square=dict(points=np.array([[0.,0.],[200.,0.],[200.,200.],[0.,200.]]),
+                    paths=[dict(vertices=[0,1,2,3],kind="outer",closed=True)],
+                    options=dict(maximum_size=40.,minimum_target=1.),
+                    size_zones=[dict(ring=[[100,40],[160,100],[100,160],[40,100]],maximum_size=8.,tag="diamond")])
+        report=meshkit.run(square).report
+        self.assertTrue(report["complete"],report)
+        zone,=report["zones"]
+        self.assertEqual((zone["tag"],zone["maximum_size"],zone["over"]),("diamond",8.,0))
+        self.assertGreater(zone["cells"],50)
+        self.assertLessEqual(zone["largest_size"],8.001)
+        self.assertEqual((report["largest_quad_aspect"],report["largest_quad_length_ratio"]),(0.,0.))
+        fine=dict(square,options=dict(maximum_size=40.,minimum_target=10.))
+        self.assertIn("minimum target",meshkit.run(fine).report["warnings"][0])
+        bad=dict(square,size_zones=[dict(ring=[[1,1],[2,2]],maximum_size=8.)])
+        self.assertEqual(meshkit.run(bad).report["code"],"size_zone")
+        # A bank-pair patch from the builder, as a fixed patch, passes strict sizing by its width.
+        patch=meshkit.make_bank_pair_patch(dict(bank_a=[[50,90],[350,90]],bank_b=[[50,110],[350,110]],across=2,along=30.))
+        self.assertTrue(patch["ok"],patch)
+        self.assertEqual((len(patch["quads"]),len(patch["xy"])),(20,33))
+        channel=dict(points=np.array([[0.,0.],[400.,0.],[400.,200.],[0.,200.]]),
+                     paths=[dict(vertices=[0,1,2,3],kind="outer",closed=True)],
+                     options=dict(cells="mixed",maximum_size=10.,minimum_target=2.,strict_sizing=True),
+                     fixed_patches=[patch])
+        report=meshkit.run(channel).report
+        self.assertTrue(report["complete"],report)
+        self.assertEqual((report["quads"],report["size_conflicts"]),(20,0))
+        self.assertAlmostEqual(report["largest_quad_aspect"],3.)
+        self.assertFalse(meshkit.make_swept_patch(dict(centreline=[[0,0]],width=1.,across=1))["ok"])
+        # Conduit strips take strip_aspect; corridor_stations is validated.
+        strip=dict(points=np.array([[0.,0.],[400.,0.],[400.,200.],[0.,200.],[60.,100.],[340.,100.]]),
+                   paths=[dict(vertices=[0,1,2,3],kind="outer",closed=True),dict(vertices=[4,5],kind="line",marker=3)],
+                   strip_widths=[0.,8.],
+                   options=dict(cells="mixed",maximum_size=40.,minimum_target=1.,strict_sizing=False,strip_aspect=3.,
+                                corridor_stations="arc_fraction"))
+        report=meshkit.run(strip).report
+        self.assertTrue(report["complete"],report)
+        self.assertGreater(report["quads"],0)
+        self.assertAlmostEqual(report["largest_quad_aspect"],3.)
+        strip["options"]["corridor_stations"]="sideways"
+        with self.assertRaises(ValueError):meshkit.run(strip)
+
     def test_invalid_requests_are_explicit(self):
         r=request();r["options"]["misspelled"]=1
         with self.assertRaises(ValueError):meshkit.run(r)

@@ -38,6 +38,8 @@
 #include "mesh/meshcdt.h"
 #include "mesh/meshcellgeom.h"
 #include "mesh/pslgprep.h"
+#include "mesh/qtnative.h"
+#include "meshkit/regions.hpp"
 
 #include "core/editgeometry.h"
 
@@ -520,6 +522,11 @@ void MeshGenerator::addPatch(const PatchMesh &p)
 void MeshGenerator::addQuadRegion(const QuadRegion &r)
 {
     m_quadRegions.append(r);
+}
+void MeshGenerator::addSizeZone(const QPolygonF &ring, const QVector<QPolygonF> &holes,
+                                double maximumSize, bool followOutline)
+{
+    m_sizeZones.append({ring, holes, maximumSize, followOutline});
 }
 void MeshGenerator::setTerrainBreaklines(const QVector<QVector<QPointF>> &lines)
 {
@@ -2001,6 +2008,31 @@ bool buildConstraintPolys(const QVector<QPolygonF> &domains,
 
 } // namespace
 
+QVector<ConstraintSegment> MeshGenerator::constraintSegmentsWithZoneOutlines() const
+{
+    QVector<ConstraintSegment> out = m_segments;
+    const bool exact = m_opts.preserveConstraintCoordinates || m_opts.unifiedCellPlanning;
+    const auto closedLoop = [exact](const QPolygonF &ring) {
+        ConstraintSegment loop; // marker 0, no tag, no strip: a plain constraint
+        loop.path = openRing(QVector<QPointF>(ring.begin(), ring.end()), exact);
+        if (loop.path.size() >= 3)
+            loop.path.append(loop.path.first());
+        else
+            loop.path.clear();
+        return loop;
+    };
+    for (const SizeZone &zone : m_sizeZones) {
+        if (!zone.followOutline)
+            continue;
+        if (ConstraintSegment loop = closedLoop(zone.ring); !loop.path.isEmpty())
+            out.append(loop);
+        for (const QPolygonF &hole : zone.holes)
+            if (ConstraintSegment loop = closedLoop(hole); !loop.path.isEmpty())
+                out.append(loop);
+    }
+    return out;
+}
+
 QVector<QVector<QPointF>> MeshGenerator::previewTerrainBreaklines() const
 {
     if (m_terrainLines.isEmpty() || !(m_opts.minCellSize > 0.0) || m_domains.isEmpty())
@@ -2011,8 +2043,9 @@ QVector<QVector<QPointF>> MeshGenerator::previewTerrainBreaklines() const
             openRing(QVector<QPointF>(m_quadRegions[i].ring.begin(), m_quadRegions[i].ring.end()), (m_opts.preserveConstraintCoordinates || m_opts.unifiedCellPlanning));
     QVector<Poly> polys;
     QVector<QVector<QPointF>> domainRings, holeRings;
-    if (!buildConstraintPolys(m_domains, m_segments, regionRings, m_quadRegions, m_patches, m_holes,
-                              &polys, &domainRings, &holeRings, (m_opts.preserveConstraintCoordinates || m_opts.unifiedCellPlanning)))
+    if (!buildConstraintPolys(m_domains, constraintSegmentsWithZoneOutlines(), regionRings,
+                              m_quadRegions, m_patches, m_holes, &polys, &domainRings, &holeRings,
+                              (m_opts.preserveConstraintCoordinates || m_opts.unifiedCellPlanning)))
         return m_terrainLines;
     if (!m_opts.allowQuads)
         for (auto &poly : polys)
@@ -2117,6 +2150,15 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
             for (const QPointF &p : cs.path)
                 if (!isFinitePt(p))
                     ++nBad;
+        for (const SizeZone &zone : m_sizeZones) {
+            for (const QPointF &p : zone.ring)
+                if (!isFinitePt(p))
+                    ++nBad;
+            for (const QPolygonF &hole : zone.holes)
+                for (const QPointF &p : hole)
+                    if (!isFinitePt(p))
+                        ++nBad;
+        }
         for (const QPointF &h : m_holes)
             if (!isFinitePt(h))
                 ++nBad;
@@ -2139,6 +2181,51 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
                     "reaching the point set, and failed coordinate reprojection.")
                     .arg(nBad));
     }
+
+    // ── Size zones ───────────────────────────────────────────────────────
+    // Cleaned rings (no closing duplicate) for the size function; a zone that cannot bind
+    // anything is an input error, reported like the other refused inputs.
+    struct ZoneShape {
+        QVector<QPointF> ring;
+        QVector<QVector<QPointF>> holes;
+        double h = 0.0;
+    };
+    QVector<ZoneShape> zoneShapes;
+    {
+        const bool exactZoneCoordinates =
+            m_opts.preserveConstraintCoordinates || m_opts.unifiedCellPlanning;
+        for (int i = 0; i < m_sizeZones.size(); ++i) {
+            const SizeZone &zone = m_sizeZones[i];
+            if (!(std::isfinite(zone.maximumSize) && zone.maximumSize > 0.0))
+                return fail(QStringLiteral("MeshGenerator: size zone %1 (addSizeZone() order) has "
+                                           "an invalid maximum size %2; it must be finite and > 0.")
+                                .arg(i)
+                                .arg(zone.maximumSize));
+            ZoneShape shape;
+            shape.ring = openRing(QVector<QPointF>(zone.ring.begin(), zone.ring.end()),
+                                  exactZoneCoordinates);
+            if (shape.ring.size() < 3)
+                return fail(QStringLiteral("MeshGenerator: size zone %1 (addSizeZone() order) has "
+                                           "fewer than 3 distinct vertices.")
+                                .arg(i));
+            for (int k = 0; k < zone.holes.size(); ++k) {
+                const QVector<QPointF> hole = openRing(
+                    QVector<QPointF>(zone.holes[k].begin(), zone.holes[k].end()),
+                    exactZoneCoordinates);
+                if (hole.size() < 3)
+                    return fail(QStringLiteral("MeshGenerator: hole %1 of size zone %2 "
+                                               "(addSizeZone() order) has fewer than 3 distinct "
+                                               "vertices.")
+                                    .arg(k)
+                                    .arg(i));
+                shape.holes.append(hole);
+            }
+            shape.h = zone.maximumSize;
+            zoneShapes.append(shape);
+        }
+    }
+    // Constraints: the inputs plus the outline of every zone that follows it.
+    const QVector<ConstraintSegment> segments = constraintSegmentsWithZoneOutlines();
 
     // ── Tag tables ───────────────────────────────────────────────────────
     for (const SteinerPoint &sp : m_steiners)
@@ -2170,6 +2257,20 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
             spacingOverrides.append(qMakePair(regionRings[i], m_quadRegions[i].spacing));
             spacingOverrideBounds.append(QPolygonF(regionRings[i]).boundingRect());
         }
+    }
+    // Size zones join the overrides after the quad regions. Unlike those they carry holes,
+    // and in the footprint fallback below they bind by the exact ring test, not their box.
+    const int firstZoneOverride = spacingOverrides.size();
+    QVector<meshkit::plan::Polygon> zoneRingsNative;
+    QVector<meshkit::plan::Vector<meshkit::plan::Polygon>> zoneHolesNative;
+    for (const ZoneShape &zone : std::as_const(zoneShapes)) {
+        spacingOverrides.append(qMakePair(zone.ring, zone.h));
+        spacingOverrideBounds.append(QPolygonF(zone.ring).boundingRect());
+        zoneRingsNative.append(native_adapter::native(QPolygonF(zone.ring)));
+        meshkit::plan::Vector<meshkit::plan::Polygon> holes;
+        for (const QVector<QPointF> &hole : zone.holes)
+            holes.append(native_adapter::native(QPolygonF(hole)));
+        zoneHolesNative.append(holes);
     }
     // Bucket the override boxes so a size query (millions during seeding and
     // refinement) tests only the few regions near it, not all of them.
@@ -2209,8 +2310,19 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
             if (x < b.left() || x > b.right() || y < b.top() || y > b.bottom())
                 continue;
             const auto &ov = spacingOverrides[k];
-            if (pointInRing(ov.first, QPointF(x, y)))
-                h = (h > 0.0) ? std::min(h, ov.second) : ov.second;
+            if (!pointInRing(ov.first, QPointF(x, y)))
+                continue;
+            if (k >= firstZoneOverride) { // a zone: not inside one of its holes
+                bool inHole = false;
+                for (const QVector<QPointF> &hole : zoneShapes[k - firstZoneOverride].holes)
+                    if (pointInRing(hole, QPointF(x, y))) {
+                        inHole = true;
+                        break;
+                    }
+                if (inHole)
+                    continue;
+            }
+            h = (h > 0.0) ? std::min(h, ov.second) : ov.second;
         }
         return h;
     };
@@ -2222,7 +2334,7 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
         if (!(std::isfinite(m_opts.patchSnapEps) && m_opts.patchSnapEps >= 0.0))
             return fail(QStringLiteral(
                 "MeshGenerator: patch snap tolerance is invalid or too small for the coordinate span."));
-        QVector<ConstraintSegment> placementSegments=m_segments;
+        QVector<ConstraintSegment> placementSegments=segments;
         if(m_opts.unifiedCellPlanning)
             for(const auto &region:m_quadRegions)if(!region.automaticCandidate && !region.isBackground){
                 ConstraintSegment boundary;boundary.path=region.ring;if(!boundary.path.isEmpty() && (boundary.path.first().x()!=boundary.path.last().x() || boundary.path.first().y()!=boundary.path.last().y()))boundary.path.append(boundary.path.first());
@@ -2237,7 +2349,7 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
     // ── Constraint polylines ─────────────────────────────────────────────
     QVector<Poly> polys;
     QVector<QVector<QPointF>> domainRings, holeRings;
-    if (!buildConstraintPolys(m_domains, m_segments, regionRings, m_quadRegions, m_patches, m_holes,
+    if (!buildConstraintPolys(m_domains, segments, regionRings, m_quadRegions, m_patches, m_holes,
                               &polys, &domainRings, &holeRings, (m_opts.preserveConstraintCoordinates || m_opts.unifiedCellPlanning)))
         return fail(QStringLiteral("MeshGenerator: no domain ring with 3 or more vertices."));
     if (!m_opts.allowQuads)
@@ -2527,7 +2639,7 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
     if(m_opts.unifiedCellPlanning) {
         QuadPlanningGeometry geometry;geometry.domains=m_domains;
         for(const auto &ring:holeRings)geometry.holes.append(QPolygonF(ring));
-        for(const auto &segment:m_segments)geometry.lines.append(segment.path);
+        for(const auto &segment:segments)geometry.lines.append(segment.path);
         geometry.lines+=previewTerrainBreaklines();
         for(const auto &point:m_steiners)geometry.pins.append(point.xy);
         geometry.fixedPatches=m_patches;
@@ -3138,11 +3250,19 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
                 double h=m_refineHook.footprintMaximumSize ? m_refineHook.footprintMaximumSize(box) : 0;
                 if(!m_refineHook.footprintMaximumSize) {
                     for(int k=0;k<3;++k) {const double v=hClamped(p[k].x(),p[k].y());if(v>0) h=h>0?std::min(h,v):v;}
-                    for(int k=0;k<spacingOverrides.size();++k)
-                        if(spacingOverrideBounds[k].intersects(box)) {
+                    for(int k=0;k<spacingOverrides.size();++k) {
+                        // Quad regions bind by bounding box as before; zones where the box
+                        // really meets the ring outside its holes.
+                        const bool meets = k >= firstZoneOverride
+                            ? meshkit::plan::regionMeetsBox(zoneRingsNative[k - firstZoneOverride],
+                                                            zoneHolesNative[k - firstZoneOverride],
+                                                            native_adapter::native(box))
+                            : spacingOverrideBounds[k].intersects(box);
+                        if(meets) {
                             const double v=std::max(hMin,spacingOverrides[k].second);
                             h=h>0?std::min(h,v):v;
                         }
+                    }
                 }
                 const double cap=h>0 ? kEquilateral*h*h : 0;
                 if(!std::isfinite(h) || h<0 || !std::isfinite(cap)) {

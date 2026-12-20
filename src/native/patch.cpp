@@ -310,9 +310,22 @@ struct BoundaryIndex {
 };
 
 /**
+ * @brief Station spacing a swept patch asks for: SweptPatch::along, or the length of an
+ * aspect-shaped cell when SweptPatch::aspect is positive.
+ * @param[in] p Borrowed swept input, unchanged; across >= 1 and finite width > 0 are required when
+ * aspect is positive (validate() checks them first).
+ * @return aspect × width / across when aspect > 0, otherwise along. No allocation or mutation.
+ */
+double sweptAlong(const SweptPatch &p) noexcept
+{
+    return p.aspect > 0 ? p.aspect * p.width / p.across : p.along;
+}
+
+/**
  * @brief Audit swept subdivision/index capacity before allocating the final patch.
  * @param[in] p Borrowed validated swept input, unchanged; across>=1 and finite nonnegative along
- * required before division, finite nonzero centerline segments checked here.
+ * (or aspect, see sweptAlong()) required before division, finite nonzero centerline segments
+ * checked here.
  * @param[in,out] segmentParts Optional borrowed vector, appends each segment subdivision count
  * without clearing; failure may retain prior partial entries. Not retained.
  * @param[out] stationCount Optional borrowed final station count, assigned only on success.
@@ -329,6 +342,7 @@ Text sweptStationCounts(const SweptPatch &p, Vector<int> *segmentParts = nullptr
     if (maxStations < 2 || p.centreline.size() > maxStations)
         return Text("Swept patch station/across counts exceed the vertex index capacity.");
     std::int64_t stations = 1;
+    const double along = sweptAlong(p);
     for (int i = 1; i < p.centreline.size(); ++i) {
         const auto &a = p.centreline[i - 1], &b = p.centreline[i];
         const double length = std::hypot(b.x() - a.x(), b.y() - a.y());
@@ -336,8 +350,8 @@ Text sweptStationCounts(const SweptPatch &p, Vector<int> *segmentParts = nullptr
             return Text("Swept patch segment ending at station %1 has a non-finite or zero length.")
                 .arg(i);
         double parts = 1;
-        if (p.along > 0) {
-            const double ratio = length / p.along;
+        if (along > 0) {
+            const double ratio = length / along;
             if (!std::isfinite(ratio) || ratio > maxStations)
                 return Text("Swept patch along-spacing requests too many stations at segment %1.")
                     .arg(i - 1);
@@ -348,7 +362,7 @@ Text sweptStationCounts(const SweptPatch &p, Vector<int> *segmentParts = nullptr
                 std::max({1.0, std::abs(a.x()), std::abs(a.y()), std::abs(b.x()), std::abs(b.y())});
             const double tolerance =
                 std::min(1e-6, std::max(1e-9, 8 * std::numeric_limits<double>::epsilon() *
-                                                  coordinateScale / p.along));
+                                                  coordinateScale / along));
             const double rounded = std::round(ratio);
             parts =
                 std::max(1.0, std::ceil(std::abs(ratio - rounded) <= tolerance ? rounded : ratio));
@@ -443,6 +457,10 @@ Text validate(const SweptPatch &p)
         return Text("Swept patch needs at least 1 quad across.");
     if (p.along < 0.0 || !std::isfinite(p.along))
         return Text("Swept patch along-spacing must be >= 0.");
+    if (!std::isfinite(p.aspect) || p.aspect < 0.0 || p.aspect > 8.0)
+        return Text("Swept patch aspect must be finite and at most 8.");
+    if (p.aspect > 0.0 && p.along != 0.0)
+        return Text("Swept patch along spacing must be 0 when aspect is given.");
     for (int i = 1; i < p.centreline.size(); ++i)
         if (p.centreline[i].x() == p.centreline[i - 1].x() &&
             p.centreline[i].y() == p.centreline[i - 1].y())
@@ -1236,22 +1254,780 @@ PatchMesh makeSweptPatch(const SweptPatch &p, Text *err)
     return pm;
 }
 
+namespace
+{
+
+/*! A canonical bank polyline parametrized by normalized arc length (makeBankPairPatch). */
+struct BankArc {
+    const Vector<Point2> *points;
+    Vector<double> fractions;
+    double length = 0;
+    /* @brief Retain a borrowed immutable canonical bank for local arc correspondence.
+     * @param[in] bank Nonempty finite bank; must outlive this local helper, not owned.
+     * No validation or allocation here; prepare() establishes the normalized ladder.
+     */
+    explicit BankArc(const Vector<Point2> &bank) : points(&bank) {}
+    /* @brief Accumulate strictly representable bank arc intervals then normalize fractions.
+     * @param[in] number One-based bank number used only in diagnostics.
+     * @return Empty success, diagnostic on collapsed/nonfinite interval; failure retains partial
+     * fractions/length. Single-use fresh helper, finite >=2-point bank required; allocates ladder.
+     */
+    Text prepare(int number)
+    {
+        fractions.reserve(points->size());
+        fractions.append(0);
+        for (int i = 1; i < points->size(); ++i) {
+            const auto delta = points->at(i) - points->at(i - 1);
+            const double segment = std::hypot(delta.x(), delta.y());
+            const double next = length + segment;
+            if (!(segment > 0) || !std::isfinite(next) || !(next > length))
+                return Text("Bank %1 has an unrepresentable arc interval at vertex %2.")
+                    .arg(number)
+                    .arg(i);
+            length = next;
+            fractions.append(length);
+        }
+        for (int i = 1; i < fractions.size(); ++i) {
+            fractions[i] /= length;
+            if (!(fractions[i] > fractions[i - 1]))
+                return Text("Bank %1 normalized stations collapse at vertex %2.")
+                    .arg(number)
+                    .arg(i);
+        }
+        fractions.last() = 1;
+        return {};
+    }
+    /* @brief Interpolate a prepared bank at an exact or bracketed normalized station.
+     * @param[in] fraction Finite [0,1] normalized arc coordinate, intended bounds unchecked.
+     * @return Bank-frame point; exact fractions preserve original vertices, above range clamps
+     * last. Requires successful prepare and immutable bank; no allocation or mutation.
+     */
+    Point2 at(double fraction) const
+    {
+        const auto it = std::lower_bound(fractions.cbegin(), fractions.cend(), fraction);
+        if (it == fractions.cend())
+            return points->last();
+        const int right = int(it - fractions.cbegin());
+        if (*it == fraction || right == 0)
+            return points->at(right);
+        const double t =
+            (fraction - fractions[right - 1]) / (fractions[right] - fractions[right - 1]);
+        return points->at(right - 1) + (points->at(right) - points->at(right - 1)) * t;
+    }
+};
+
+/**
+ * @brief Unsigned angle between two direction vectors.
+ * @param[in] u Borrowed nonzero finite direction, unchanged.
+ * @param[in] v Borrowed nonzero finite direction, unchanged.
+ * @return Degrees in [0, 180]; no allocation or mutation.
+ */
+double angleDegrees(const Point2 &u, const Point2 &v) noexcept
+{
+    return std::atan2(std::abs(cross(u, v)), Point2::dotProduct(u, v)) * (180.0 / pi);
+}
+
+/*! One sample of the traced corridor midline (BankPairPatch::aspect > 0). */
+struct MidlineSample {
+    Point2 m;              ///< Midpoint between the paired bank points.
+    Point2 t;              ///< Unit tangent of the midline (central difference over a window).
+    Point2 a, b;           ///< Paired points on bank A and bank B.
+    double ta = 0, tb = 0; ///< Normalized arc fractions of #a and #b on their banks.
+    double w = 0;          ///< Local width |a - b|.
+    double w0 = 0;         ///< Width of the arc-fraction pairing; bounds the cross-line search.
+    double s = 0;          ///< Arc length along the midline from its start.
+    double f = 0;          ///< Cumulative station density, the integral of across / (aspect w).
+    bool paired = false;   ///< True once both cross-line intersections were found.
+};
+
+/*! A station: the cross line through a midline point, meeting both banks. */
+struct MidlineStation {
+    enum Kind { End, Length, Turn, Deviation };
+    double s = 0;          ///< Midline arc length of the station.
+    Point2 m, t;           ///< Midline point and unit tangent there.
+    Point2 a, b;           ///< Where the cross line meets bank A and bank B.
+    double ta = 0, tb = 0; ///< Normalized arc fractions of #a and #b.
+    double w = 0;          ///< Cross-line width |a - b|.
+    Kind kind = Length;    ///< Which rule placed the station.
+};
+
+/**
+ * @brief Midline stations for makeBankPairPatch() when BankPairPatch::aspect is positive.
+ *
+ * The arc-fraction midline (A(t) + B(t)) / 2 is sampled densely and re-paired twice by
+ * projection: the cross line through each midpoint, perpendicular to the midline tangent, is
+ * intersected with both banks and the midpoint moves to the middle of the two intersections.
+ * Stations are then placed along the midline so each cell is aspect × local width / across long
+ * (the per-cell target is scaled by at most half a cell so the last station lands on the end),
+ * shortened where the midline turns by more than the limit over one cell, and where a bank chord
+ * would leave a bank vertex farther than the allowed deviation. The two end stations are the
+ * exact bank ends. Borrows the banks and arcs, which must outlive the builder.
+ */
+class MidlineCorridor
+{
+public:
+    /**
+     * @brief Bind the validated, canonically oriented banks.
+     * @param[in] p Borrowed request; aspect > 0, across >= 1, maximumTurnDegrees in (0, 90] and
+     * bankDeviation >= 0 already validated. Retained by reference.
+     * @param[in] arcA Prepared arc ladder of canonical bank A, retained.
+     * @param[in] arcB Prepared arc ladder of canonical bank B (running the same way), retained.
+     * @param[in] ccw True when the outline (bank A forward, bank B back) is counterclockwise, so
+     * bank B lies to the left of bank A's direction.
+     */
+    MidlineCorridor(const BankPairPatch &p, const BankArc &arcA, const BankArc &arcB, bool ccw)
+        : p_(p), arcA_(arcA), arcB_(arcB), ccw_(ccw), sideA_(ccw ? -1 : 1)
+    {
+    }
+
+    /**
+     * @brief Trace the midline, place the stations and lay out the patch.
+     * @param[in] maxStations Largest station count the vertex index capacity allows.
+     * @param[out] err Optional diagnostic, set on failure only.
+     * @param[out] shaping Optional report, filled on success only.
+     * @return The validated patch, or an empty one with @p err set.
+     */
+    PatchMesh build(std::int64_t maxStations, Text *err, BankPairShaping *shaping);
+
+private:
+    const BankPairPatch &p_;
+    const BankArc &arcA_, &arcB_;
+    const bool ccw_;
+    const int sideA_; ///< Sign of the cross-line parameter (along the left normal) toward bank A.
+    Vector<MidlineSample> samples_;
+    Vector<MidlineStation> stations_;
+    int turnLimited_ = 0, deviationLimited_ = 0;
+
+    /**
+     * @brief Nearest intersection of a cross line with a bank, walking the bank's segments
+     * outward from a starting arc position while they stay within arc reach of it.
+     * @param[in] arc Prepared bank.
+     * @param[in] t0 Normalized arc fraction where the walk starts (the current pairing).
+     * @param[in] from Bank point at @p t0.
+     * @param[in] m Point on the cross line (the midpoint).
+     * @param[in] normal Unit direction of the cross line.
+     * @param[in] side Required sign of the line parameter: the bank lies at m + s normal with
+     * s × side >= 0.
+     * @param[in] reach Largest |s| accepted.
+     * @param[out] hit Intersection point, exact bank vertices when met.
+     * @param[out] fraction Normalized arc fraction of @p hit.
+     * @return True when an intersection within reach exists on the required side.
+     */
+    static bool crossBank(const BankArc &arc, double t0, const Point2 &from, const Point2 &m,
+                          const Point2 &normal, int side, double reach, Point2 *hit,
+                          double *fraction);
+    Text trace();
+    void tangents();
+    int segmentAt(double s) const;
+    double densityAt(double s) const;
+    MidlineStation station(double s, MidlineStation::Kind kind) const;
+    double requestedLength(const MidlineStation &left, const MidlineStation &right) const;
+    Text place(std::int64_t maxStations);
+    bool needsSplit(const MidlineStation &left, const MidlineStation &right, double *split) const;
+    double nearestParameter(const Point2 &vertex, double s0, double s1) const;
+    Text deviation(std::int64_t maxStations);
+};
+
+bool MidlineCorridor::crossBank(const BankArc &arc, double t0, const Point2 &from, const Point2 &m,
+                                const Point2 &normal, int side, double reach, Point2 *hit,
+                                double *fraction)
+{
+    const Vector<Point2> &pts = *arc.points;
+    const int segments = int(pts.size()) - 1;
+    if (segments < 1 || !(reach > 0))
+        return false;
+    int k0 = int(std::upper_bound(arc.fractions.cbegin(), arc.fractions.cend(), t0) -
+                 arc.fractions.cbegin()) -
+             1;
+    k0 = std::clamp(k0, 0, segments - 1);
+    const double arc0 = t0 * arc.length;
+    // A bank point within reach of m is within reach + |from - m| of `from`; twice that arc
+    // length on each side covers any bank that does not fold back on itself inside the corridor.
+    const double arcReach = 2 * (reach + std::hypot(from.x() - m.x(), from.y() - m.y()));
+    double best = std::numeric_limits<double>::infinity();
+    bool found = false;
+    const auto test = [&](int k) {
+        const Point2 &P = pts[k], &Q = pts[k + 1];
+        const Point2 d = Q - P;
+        const double denominator = cross(normal, d);
+        const double dLength = std::hypot(d.x(), d.y());
+        if (!(std::abs(denominator) > 1e-12 * dLength))
+            return; // parallel to the cross line
+        const Point2 pm = P - m;
+        const double s = cross(pm, d) / denominator;
+        const double u = cross(pm, normal) / denominator;
+        if (!std::isfinite(s) || !std::isfinite(u) || u < -1e-9 || u > 1 + 1e-9)
+            return;
+        if (s * side < -1e-12 * reach || std::abs(s) > reach || std::abs(s) >= best)
+            return;
+        best = std::abs(s);
+        found = true;
+        if (u <= 0) {
+            *hit = P;
+            *fraction = arc.fractions[k];
+        } else if (u >= 1) {
+            *hit = Q;
+            *fraction = arc.fractions[k + 1];
+        } else {
+            *hit = P + d * u;
+            *fraction = arc.fractions[k] + (arc.fractions[k + 1] - arc.fractions[k]) * u;
+        }
+    };
+    test(k0);
+    for (int step = 1;; ++step) {
+        bool any = false;
+        const int left = k0 - step, right = k0 + step;
+        if (left >= 0 && arc0 - arc.fractions[left + 1] * arc.length <= arcReach) {
+            test(left);
+            any = true;
+        }
+        if (right < segments && arc.fractions[right] * arc.length - arc0 <= arcReach) {
+            test(right);
+            any = true;
+        }
+        if (!any)
+            break;
+    }
+    return found;
+}
+
+void MidlineCorridor::tangents()
+{
+    const int n = samples_.size();
+    double length = 0, width = 0;
+    for (int k = 0; k < n; ++k) {
+        width += samples_[k].w0;
+        if (k > 0) {
+            const Point2 d = samples_[k].m - samples_[k - 1].m;
+            length += std::hypot(d.x(), d.y());
+        }
+    }
+    // Central difference over a window of about a quarter width each side, at least one
+    // sample: bank polygonization and survey noise do not then wobble the cross lines.
+    const double ds = length / std::max(1, n - 1);
+    width /= std::max(1, n);
+    int h = 1;
+    if (ds > 0 && std::isfinite(width / ds))
+        h = int(std::min(double(std::max(1, (n - 1) / 4)),
+                         std::max(1.0, std::round(0.25 * width / ds))));
+    Point2 previous(1, 0);
+    for (int k = 0; k < n; ++k) {
+        const int lo = std::max(0, k - h), hi = std::min(n - 1, k + h);
+        const Point2 d = samples_[hi].m - samples_[lo].m;
+        const double len = std::hypot(d.x(), d.y());
+        if (len > 0 && std::isfinite(len))
+            previous = d / len;
+        samples_[k].t = previous;
+    }
+}
+
+Text MidlineCorridor::trace()
+{
+    double shortest = std::numeric_limits<double>::infinity();
+    for (const BankArc *arc : {&arcA_, &arcB_})
+        for (int i = 1; i < arc->fractions.size(); ++i)
+            shortest =
+                std::min(shortest, (arc->fractions[i] - arc->fractions[i - 1]) * arc->length);
+    const double longest = std::max(arcA_.length, arcB_.length);
+    if (!(shortest > 0) || !std::isfinite(longest))
+        return Text("Bank-pair midline cannot be sampled: a bank interval is not representable.");
+    // About four samples per shortest bank interval, between 200 and 20000.
+    const double wanted = std::ceil(4 * longest / shortest);
+    const int n = int(std::clamp(std::isfinite(wanted) ? wanted : 20000.0, 200.0, 20000.0));
+    samples_.resize(n);
+    for (int k = 0; k < n; ++k) {
+        const double t = double(k) / (n - 1);
+        MidlineSample &sample = samples_[k];
+        sample.a = arcA_.at(t);
+        sample.b = arcB_.at(t);
+        sample.ta = sample.tb = t;
+        sample.m = sample.a + (sample.b - sample.a) * 0.5;
+        sample.w0 = sample.w =
+            std::hypot(sample.b.x() - sample.a.x(), sample.b.y() - sample.a.y());
+    }
+    tangents();
+    // Re-pair by projection, twice. The end samples stay the exact bank ends; a sample whose
+    // cross line misses a bank (near a slanted end, a concave bank) keeps its pairing.
+    for (int iteration = 0; iteration < 2; ++iteration) {
+        Vector<MidlineSample> next = samples_;
+        for (int k = 1; k + 1 < n; ++k) {
+            const MidlineSample &sample = samples_[k];
+            const Point2 normal(-sample.t.y(), sample.t.x());
+            const double reach = 2 * sample.w0;
+            Point2 hitA, hitB;
+            double fractionA = 0, fractionB = 0;
+            if (!crossBank(arcA_, sample.ta, sample.a, sample.m, normal, sideA_, reach, &hitA,
+                           &fractionA) ||
+                !crossBank(arcB_, sample.tb, sample.b, sample.m, normal, -sideA_, reach, &hitB,
+                           &fractionB))
+                continue;
+            MidlineSample &out = next[k];
+            out.a = hitA;
+            out.b = hitB;
+            out.ta = fractionA;
+            out.tb = fractionB;
+            out.m = hitA + (hitB - hitA) * 0.5;
+            out.w = std::hypot(hitB.x() - hitA.x(), hitB.y() - hitA.y());
+            out.paired = true;
+        }
+        samples_ = std::move(next);
+        tangents();
+    }
+    int paired = 0;
+    for (int k = 1; k + 1 < n; ++k)
+        paired += samples_[k].paired ? 1 : 0;
+    if (2 * paired < n - 2)
+        return Text("Bank-pair midline cross lines miss a bank at most samples; the banks do not "
+                    "face each other closely enough for midline stations (use aspect 0).");
+    // Arc length and the station density across / (aspect × width) along the midline.
+    for (int k = 0; k < n; ++k)
+        if (!(samples_[k].w > 0) || !std::isfinite(samples_[k].w))
+            return Text("Bank-pair midline width vanishes at sample %1; the banks touch or cross.")
+                .arg(k);
+    const auto density = [&](const MidlineSample &sample) {
+        return double(p_.across) / (p_.aspect * sample.w);
+    };
+    samples_[0].s = 0;
+    samples_[0].f = 0;
+    for (int k = 1; k < n; ++k) {
+        const Point2 d = samples_[k].m - samples_[k - 1].m;
+        samples_[k].s = samples_[k - 1].s + std::hypot(d.x(), d.y());
+        samples_[k].f = samples_[k - 1].f +
+                        0.5 * (density(samples_[k - 1]) + density(samples_[k])) *
+                            (samples_[k].s - samples_[k - 1].s);
+    }
+    const double total = samples_.last().s;
+    if (!(total > 0) || !std::isfinite(total) || !std::isfinite(samples_.last().f))
+        return Text("Bank-pair midline has zero or non-finite length.");
+    return {};
+}
+
+int MidlineCorridor::segmentAt(double s) const
+{
+    // Largest k with samples_[k].s <= s, clamped so k + 1 is a sample.
+    const auto it = std::upper_bound(samples_.cbegin(), samples_.cend(), s,
+                                     [](double v, const MidlineSample &x) { return v < x.s; });
+    const int k = int(it - samples_.cbegin()) - 1;
+    return std::clamp(k, 0, int(samples_.size()) - 2);
+}
+
+double MidlineCorridor::densityAt(double s) const
+{
+    const int k = segmentAt(s);
+    const MidlineSample &lo = samples_[k], &hi = samples_[k + 1];
+    const double span = hi.s - lo.s;
+    const double f = span > 0 ? std::clamp((s - lo.s) / span, 0.0, 1.0) : 0.0;
+    return lo.f + (hi.f - lo.f) * f;
+}
+
+MidlineStation MidlineCorridor::station(double s, MidlineStation::Kind kind) const
+{
+    MidlineStation st;
+    st.kind = kind;
+    if (kind == MidlineStation::End) {
+        const MidlineSample &sample = s <= 0 ? samples_.first() : samples_.last();
+        st.s = sample.s;
+        st.m = sample.m;
+        st.t = sample.t;
+        st.a = sample.a;
+        st.b = sample.b;
+        st.ta = sample.ta;
+        st.tb = sample.tb;
+        st.w = sample.w;
+        return st;
+    }
+    const int k = segmentAt(s);
+    const MidlineSample &lo = samples_[k], &hi = samples_[k + 1];
+    const double span = hi.s - lo.s;
+    const double f = span > 0 ? std::clamp((s - lo.s) / span, 0.0, 1.0) : 0.0;
+    st.s = s;
+    st.m = lo.m + (hi.m - lo.m) * f;
+    const Point2 t = lo.t + (hi.t - lo.t) * f;
+    const double tLength = std::hypot(t.x(), t.y());
+    st.t = tLength > 0 ? t / tLength : lo.t;
+    const double ta0 = lo.ta + (hi.ta - lo.ta) * f, tb0 = lo.tb + (hi.tb - lo.tb) * f;
+    const double reach = 2 * std::max(lo.w0 + (hi.w0 - lo.w0) * f, lo.w + (hi.w - lo.w) * f);
+    const Point2 normal(-st.t.y(), st.t.x());
+    Point2 hitA, hitB;
+    double fractionA = 0, fractionB = 0;
+    if (crossBank(arcA_, ta0, arcA_.at(ta0), st.m, normal, sideA_, reach, &hitA, &fractionA) &&
+        crossBank(arcB_, tb0, arcB_.at(tb0), st.m, normal, -sideA_, reach, &hitB, &fractionB)) {
+        st.a = hitA;
+        st.b = hitB;
+        st.ta = fractionA;
+        st.tb = fractionB;
+    } else {
+        // The cross line misses a bank: fall back to the pairing of the bracketing samples.
+        st.ta = ta0;
+        st.tb = tb0;
+        st.a = arcA_.at(ta0);
+        st.b = arcB_.at(tb0);
+    }
+    st.w = std::hypot(st.b.x() - st.a.x(), st.b.y() - st.a.y());
+    return st;
+}
+
+double MidlineCorridor::requestedLength(const MidlineStation &left,
+                                        const MidlineStation &right) const
+{
+    return p_.aspect * 0.5 * (left.w + right.w) / p_.across;
+}
+
+Text MidlineCorridor::place(std::int64_t maxStations)
+{
+    const int n = samples_.size();
+    const double total = samples_.last().s, totalDensity = samples_.last().f;
+    const double maxTurn = p_.maximumTurnDegrees;
+    const double tiny = total * 1e-9;
+    const std::int64_t limit = std::min<std::int64_t>(maxStations, 4 * std::int64_t(n) + 2);
+    stations_.clear();
+    turnLimited_ = deviationLimited_ = 0;
+    stations_.append(station(0, MidlineStation::End));
+    // Whole cells of the requested length fit the midline only by chance; scaling the target by
+    // at most half a cell makes the last station land on the end instead of leaving a remnant.
+    // A turn-limited station resets the count, so the walk resumes from the last one with the
+    // remaining midline rescaled, until no turn-limited station is placed.
+    int anchor = 0;
+    for (int pass = 0; pass < 64; ++pass) {
+        while (stations_.size() > anchor + 1) {
+            if (stations_.last().kind == MidlineStation::Turn)
+                --turnLimited_;
+            stations_.pop_back();
+        }
+        MidlineStation current = stations_[anchor];
+        double fStation = densityAt(current.s);
+        const double remaining = totalDensity - fStation;
+        const double delta = remaining / std::max(1.0, std::round(remaining));
+        double sPrev = current.s, fPrev = fStation, turnPrev = 0;
+        int lastTurn = -1;
+        int k = segmentAt(current.s) + 1;
+        while (k < n) {
+            const MidlineSample &sample = samples_[k];
+            if (!(sample.s > current.s)) {
+                ++k;
+                continue;
+            }
+            const double turn = angleDegrees(current.t, sample.t);
+            // Both rules may trigger within one sample step; the one met first along the
+            // midline places the station (positions interpolated linearly within the step).
+            double sNew = -1;
+            MidlineStation::Kind kind = MidlineStation::Length;
+            if (sample.f - fStation >= delta) {
+                const double fraction =
+                    sample.f > fPrev
+                        ? std::clamp((delta - (fPrev - fStation)) / (sample.f - fPrev), 0.0, 1.0)
+                        : 1.0;
+                sNew = sPrev + fraction * (sample.s - sPrev);
+            }
+            if (turn >= maxTurn) {
+                const double fraction =
+                    turn > turnPrev
+                        ? std::clamp((maxTurn - turnPrev) / (turn - turnPrev), 0.0, 1.0)
+                        : 1.0;
+                const double sTurn = sPrev + fraction * (sample.s - sPrev);
+                if (sNew < 0 || sTurn < sNew) {
+                    sNew = sTurn;
+                    kind = MidlineStation::Turn;
+                }
+            }
+            if (!(sNew > current.s)) {
+                // No station in [sPrev, sample.s] (or a numerically empty one): advance.
+                sPrev = sample.s;
+                fPrev = sample.f;
+                turnPrev = turn;
+                ++k;
+                continue;
+            }
+            if (sNew >= total - tiny)
+                break; // the end station closes the interval
+            if (stations_.size() + 1 >= limit)
+                return Text("Bank-pair midline station count exceeds the vertex index capacity.");
+            current = station(sNew, kind);
+            if (kind == MidlineStation::Turn) {
+                ++turnLimited_;
+                lastTurn = stations_.size();
+            }
+            stations_.append(current);
+            sPrev = current.s;
+            fPrev = fStation = densityAt(current.s);
+            turnPrev = 0;
+            // The same sample is judged again against the new station.
+        }
+        if (lastTurn < 0)
+            break;
+        anchor = lastTurn;
+    }
+    stations_.append(station(total, MidlineStation::End));
+    // A last interval shorter than half a cell joins the one before it when the merged cell
+    // stays within 1.25 cells and within the turn limit.
+    if (stations_.size() >= 3) {
+        const int last = stations_.size() - 1;
+        const MidlineStation &end = stations_[last], &previous = stations_[last - 1],
+                             &before = stations_[last - 2];
+        if (end.s - previous.s < 0.5 * requestedLength(previous, end)) {
+            const double merged = end.s - before.s;
+            if (merged <= 1.25 * requestedLength(before, end) &&
+                angleDegrees(before.t, end.t) <= maxTurn) {
+                if (previous.kind == MidlineStation::Turn)
+                    --turnLimited_;
+                stations_.erase(stations_.begin() + (last - 1));
+            }
+        }
+    }
+    return {};
+}
+
+double MidlineCorridor::nearestParameter(const Point2 &vertex, double s0, double s1) const
+{
+    const int n = samples_.size();
+    const int k0 = segmentAt(s0), k1 = std::min(n - 1, segmentAt(s1) + 1);
+    // g changes sign where the cross line passes through the vertex.
+    const auto g = [&](int k) {
+        return Point2::dotProduct(vertex - samples_[k].m, samples_[k].t);
+    };
+    int bestK = k0;
+    double best = std::numeric_limits<double>::infinity();
+    for (int k = k0; k <= k1; ++k) {
+        const double value = std::abs(g(k));
+        if (value < best) {
+            best = value;
+            bestK = k;
+        }
+    }
+    double s = samples_[bestK].s;
+    const double gk = g(bestK);
+    for (int other : {bestK - 1, bestK + 1}) {
+        if (other < k0 || other > k1)
+            continue;
+        const double go = g(other);
+        if ((gk > 0) != (go > 0) && gk != go) {
+            const double f = gk / (gk - go);
+            s = samples_[bestK].s + f * (samples_[other].s - samples_[bestK].s);
+            break;
+        }
+    }
+    return std::clamp(s, s0, s1);
+}
+
+bool MidlineCorridor::needsSplit(const MidlineStation &left, const MidlineStation &right,
+                                 double *split) const
+{
+    const double length = right.s - left.s;
+    const double target = requestedLength(left, right);
+    if (!(length >= 0.25 * target))
+        return false; // accepted as is
+    const double tolerance =
+        p_.bankDeviation > 0 ? p_.bankDeviation : 0.1 * 0.5 * (left.w + right.w);
+    double worst = tolerance;
+    Point2 worstVertex;
+    bool found = false;
+    // Bank vertices strictly between the two bank stations against the chord between them.
+    const auto scan = [&](const BankArc &arc, double t0, double t1, const Point2 &c0,
+                          const Point2 &c1) {
+        const Vector<Point2> &pts = *arc.points;
+        const int lo = int(std::upper_bound(arc.fractions.cbegin(), arc.fractions.cend(), t0) -
+                           arc.fractions.cbegin());
+        const int hi = int(std::lower_bound(arc.fractions.cbegin(), arc.fractions.cend(), t1) -
+                           arc.fractions.cbegin());
+        const Point2 chord = c1 - c0;
+        const double chordLength2 = Point2::dotProduct(chord, chord);
+        for (int v = lo; v < hi && v < pts.size(); ++v) {
+            const Point2 d = pts[v] - c0;
+            const double u = chordLength2 > 0
+                                 ? std::clamp(Point2::dotProduct(d, chord) / chordLength2, 0.0, 1.0)
+                                 : 0.0;
+            const Point2 offset = d - chord * u;
+            const double distance = std::hypot(offset.x(), offset.y());
+            if (distance > worst) {
+                worst = distance;
+                worstVertex = pts[v];
+                found = true;
+            }
+        }
+    };
+    scan(arcA_, left.ta, right.ta, left.a, right.a);
+    scan(arcB_, left.tb, right.tb, left.b, right.b);
+    if (!found)
+        return false;
+    // Split where the cross line passes nearest the worst vertex, kept at least a quarter cell
+    // (or half the interval) from both ends so no sliver cell is created.
+    const double margin = std::min(0.25 * target, 0.5 * length);
+    *split = std::clamp(nearestParameter(worstVertex, left.s, right.s), left.s + margin,
+                        right.s - margin);
+    return true;
+}
+
+Text MidlineCorridor::deviation(std::int64_t maxStations)
+{
+    const std::int64_t limit =
+        std::min<std::int64_t>(maxStations, 4 * std::int64_t(samples_.size()) + 2);
+    int i = 0;
+    while (i + 1 < stations_.size()) {
+        double split = 0;
+        if (!needsSplit(stations_[i], stations_[i + 1], &split)) {
+            ++i;
+            continue;
+        }
+        if (stations_.size() + 1 >= limit)
+            return Text("Bank-pair midline station count exceeds the vertex index capacity.");
+        const MidlineStation inserted = station(split, MidlineStation::Deviation);
+        if (!(inserted.s > stations_[i].s) || !(inserted.s < stations_[i + 1].s)) {
+            ++i; // cannot split further
+            continue;
+        }
+        stations_.insert(stations_.begin() + (i + 1), inserted);
+        ++deviationLimited_;
+        // The left half is judged next; the right half when i advances past it.
+    }
+    return {};
+}
+
+PatchMesh MidlineCorridor::build(std::int64_t maxStations, Text *err, BankPairShaping *shaping)
+{
+    const auto fail = [&](const Text &message) {
+        if (err)
+            *err = message;
+        return PatchMesh();
+    };
+    Text error = trace();
+    if (error.isEmpty())
+        error = place(maxStations);
+    if (error.isEmpty())
+        error = deviation(maxStations);
+    if (!error.isEmpty())
+        return fail(error);
+
+    const int ns = stations_.size(), na = p_.across;
+    if (ns < 2)
+        return fail(Text("Bank-pair midline produced fewer than two stations."));
+    error = gridDimensions(ns - 1, na);
+    if (!error.isEmpty())
+        return fail(error);
+    // Stations must advance along the midline and both banks, or the cells between them fold.
+    for (int i = 1; i < ns; ++i) {
+        const MidlineStation &previous = stations_[i - 1], &current = stations_[i];
+        if (!(current.s > previous.s) || !(current.ta > previous.ta) ||
+            !(current.tb > previous.tb))
+            return fail(Text("Bank-pair midline cells fold at station %1 (a tight bend or a sharp "
+                             "bank corner); reduce the aspect or the cells across, or use aspect 0 "
+                             "for the station-union rule.")
+                            .arg(i));
+    }
+
+    PatchMesh pm;
+    pm.tag = p_.tag;
+    pm.xy.reserve(ns * (na + 1));
+    for (int i = 0; i < ns; ++i) {
+        const Point2 aPoint = stations_[i].a, bPoint = stations_[i].b;
+        for (int across = 0; across <= na; ++across) {
+            // Bank points exact; interior rows divide the cross line evenly.
+            const Point2 point = across == 0 ? aPoint
+                                 : across == na
+                                     ? bPoint
+                                     : aPoint + (bPoint - aPoint) * (double(across) / na);
+            if (!finitePt(point))
+                return fail(Text("Bank-pair interpolation is non-finite at station %1.").arg(i));
+            pm.xy.append(point);
+        }
+    }
+    const auto vertex = [na](int i, int j) { return i * (na + 1) + j; };
+    pm.quads.reserve((ns - 1) * na);
+    for (int i = 0; i + 1 < ns; ++i)
+        for (int j = 0; j < na; ++j) {
+            MeshTriangle quad;
+            quad.tag = p_.tag;
+            quad.v0 = vertex(i, j);
+            quad.v1 = ccw_ ? vertex(i + 1, j) : vertex(i, j + 1);
+            quad.v2 = vertex(i + 1, j + 1);
+            quad.v3 = ccw_ ? vertex(i, j + 1) : vertex(i + 1, j);
+            pm.quads.append(quad);
+        }
+    pm.boundarySegments.reserve(2 * (ns - 1) + 2 * na);
+    for (int i = 0; i + 1 < ns; ++i) {
+        pm.boundarySegments.append(std::make_pair(vertex(i, 0), vertex(i + 1, 0)));
+        pm.boundarySegments.append(std::make_pair(vertex(i, na), vertex(i + 1, na)));
+    }
+    for (int j = 0; j < na; ++j) {
+        pm.boundarySegments.append(std::make_pair(vertex(0, j), vertex(0, j + 1)));
+        pm.boundarySegments.append(std::make_pair(vertex(ns - 1, j), vertex(ns - 1, j + 1)));
+    }
+    int badVertex = -1, otherVertex = -1;
+    error = validatePatchMesh(pm, nullptr, &badVertex, &otherVertex);
+    if (!error.isEmpty()) {
+        if (otherVertex >= 0)
+            return fail(Text("Bank-pair cells conflict near stations %1 and %2: %3")
+                            .arg(badVertex / (na + 1))
+                            .arg(otherVertex / (na + 1))
+                            .arg(error));
+        if (badVertex >= 0)
+            return fail(Text("Bank-pair midline cells fold at station %1 (a tight bend or a sharp "
+                             "bank corner); reduce the aspect or the cells across, or use aspect 0 "
+                             "for the station-union rule: %2")
+                            .arg(badVertex / (na + 1))
+                            .arg(error));
+        return fail(Text("Bank-pair patch is invalid: %1").arg(error));
+    }
+
+    if (shaping) {
+        BankPairShaping report;
+        report.stations = ns;
+        report.turnLimited = turnLimited_;
+        report.deviationLimited = deviationLimited_;
+        double widthIntegral = 0;
+        for (int k = 1; k < samples_.size(); ++k)
+            widthIntegral += 0.5 * (samples_[k - 1].w + samples_[k].w) *
+                             (samples_[k].s - samples_[k - 1].s);
+        report.requestedAlong = p_.aspect * (widthIntegral / samples_.last().s) / na;
+        report.shortestAlong = std::numeric_limits<double>::infinity();
+        for (int i = 1; i < ns; ++i) {
+            report.shortestAlong =
+                std::min(report.shortestAlong, stations_[i].s - stations_[i - 1].s);
+            report.largestTurnDegrees = std::max(
+                report.largestTurnDegrees, angleDegrees(stations_[i - 1].t, stations_[i].t));
+        }
+        const auto length = [&](int u, int v) {
+            const Point2 d = pm.xy[v] - pm.xy[u];
+            return std::hypot(d.x(), d.y());
+        };
+        double aspectSum = 0;
+        for (int i = 0; i + 1 < ns; ++i)
+            for (int j = 0; j < na; ++j) {
+                const double along = 0.5 * (length(vertex(i, j), vertex(i + 1, j)) +
+                                            length(vertex(i, j + 1), vertex(i + 1, j + 1)));
+                const double across = 0.5 * (length(vertex(i, j), vertex(i, j + 1)) +
+                                             length(vertex(i + 1, j), vertex(i + 1, j + 1)));
+                const double longer = std::max(along, across), shorter = std::min(along, across);
+                aspectSum += shorter > 0 ? longer / shorter : 0.0;
+            }
+        report.meanAspect = aspectSum / double((ns - 1) * na);
+        *shaping = report;
+    }
+    return pm;
+}
+
+} // namespace
+
 /**
  * @brief Build a conforming strip between two finite simple disjoint open banks.
  * @param[in] p Borrowed bank arrays/across/along/tag, unchanged. across>=1, finite nonnegative
  * along; each bank >=2 finite nonduplicate consecutive points and not explicitly closed. Common
- * XY units.
+ * XY units. A positive aspect selects midline stations (MidlineCorridor); along must then be 0.
  * @param[out] err Optional borrowed diagnostic, set on failure, not retained; success clearing
  * is stated below.
+ * @param[out] shaping Optional borrowed report, zero-filled at entry and filled on success for
+ * midline stations (aspect > 0); it stays zero for the station-union rule and on failure.
  * @return Owned XY-only patch with local-index CCW quads/boundary and copied tag; empty on
  * checked failure. No elevations, source mutation, coordinate conversion, engine/file access or
  * retained inputs. Index capacity checks do not constitute a practical memory budget or
  * allocation-failure handling. err cleared at entry. Pairs ends by minimum total connection
  * length, rejects near ties, canonicalizes bank direction/order, and requires simple outline
- * including connectors. Unions exact normalized arc-vertex fractions so every original bend
- * survives; positive along subdivides using longer bank advance. Rejects unrepresentable
- * fractions/counts/points, folded cells and remote contacts. This is normalized arc
- * correspondence, not a surveyed station match. No source reordering or cancellation.
+ * including connectors. With aspect 0: unions exact normalized arc-vertex fractions so every
+ * original bend survives; positive along subdivides using longer bank advance. This is
+ * normalized arc correspondence, not a surveyed station match. With aspect > 0: midline stations
+ * (see MidlineCorridor), whose cross lines are perpendicular to the traced midline and whose
+ * bank points are the cross-line intersections, bank ends exact. Both reject unrepresentable
+ * fractions/counts/points, folded cells and remote contacts. No source reordering or
+ * cancellation.
  */
 PatchMesh makeBankPairPatch(const BankPairPatch &p, Text *err, BankPairShaping *shaping)
 {
@@ -1268,6 +2044,15 @@ PatchMesh makeBankPairPatch(const BankPairPatch &p, Text *err, BankPairShaping *
         return fail(Text("Bank-pair across count must be positive."));
     if (!std::isfinite(p.along) || p.along < 0)
         return fail(Text("Bank-pair along spacing must be finite and nonnegative."));
+    if (!std::isfinite(p.aspect) || p.aspect < 0 || p.aspect > 8)
+        return fail(Text("Bank-pair aspect must be finite and at most 8."));
+    if (p.aspect > 0 && p.along != 0)
+        return fail(Text("Bank-pair along spacing must be 0 when aspect is given."));
+    if (!std::isfinite(p.maximumTurnDegrees) || !(p.maximumTurnDegrees > 0) ||
+        p.maximumTurnDegrees > 90)
+        return fail(Text("Bank-pair maximum turn must be finite and in (0, 90] degrees."));
+    if (!std::isfinite(p.bankDeviation) || p.bankDeviation < 0)
+        return fail(Text("Bank-pair bank deviation must be finite and nonnegative."));
     const std::int64_t maxStations = std::numeric_limits<int>::max() / (std::int64_t(p.across) + 1);
     if (maxStations < 2 || p.bankA.size() > maxStations || p.bankB.size() > maxStations)
         return fail(Text("Bank-pair station/across counts exceed the vertex index capacity."));
@@ -1361,69 +2146,19 @@ PatchMesh makeBankPairPatch(const BankPairPatch &p, Text *err, BankPairShaping *
         return fail(Text("Bank boundary has zero or non-finite area."));
     const bool ccw = boundaryArea > 0;
 
-    struct BankArc {
-        const Vector<Point2> *points;
-        Vector<double> fractions;
-        double length = 0;
-        /* @brief Retain a borrowed immutable canonical bank for local arc correspondence.
-         * @param[in] bank Nonempty finite bank; must outlive this local helper, not owned.
-         * No validation or allocation here; prepare() establishes the normalized ladder.
-         */
-        explicit BankArc(const Vector<Point2> &bank) : points(&bank) {}
-        /* @brief Accumulate strictly representable bank arc intervals then normalize fractions.
-         * @param[in] number One-based bank number used only in diagnostics.
-         * @return Empty success, diagnostic on collapsed/nonfinite interval; failure retains partial
-         * fractions/length. Single-use fresh helper, finite >=2-point bank required; allocates ladder.
-         */
-        Text prepare(int number)
-        {
-            fractions.reserve(points->size());
-            fractions.append(0);
-            for (int i = 1; i < points->size(); ++i) {
-                const auto delta = points->at(i) - points->at(i - 1);
-                const double segment = std::hypot(delta.x(), delta.y());
-                const double next = length + segment;
-                if (!(segment > 0) || !std::isfinite(next) || !(next > length))
-                    return Text("Bank %1 has an unrepresentable arc interval at vertex %2.")
-                        .arg(number)
-                        .arg(i);
-                length = next;
-                fractions.append(length);
-            }
-            for (int i = 1; i < fractions.size(); ++i) {
-                fractions[i] /= length;
-                if (!(fractions[i] > fractions[i - 1]))
-                    return Text("Bank %1 normalized stations collapse at vertex %2.")
-                        .arg(number)
-                        .arg(i);
-            }
-            fractions.last() = 1;
-            return {};
-        }
-        /* @brief Interpolate a prepared bank at an exact or bracketed normalized station.
-         * @param[in] fraction Finite [0,1] normalized arc coordinate, intended bounds unchecked.
-         * @return Bank-frame point; exact fractions preserve original vertices, above range clamps
-         * last. Requires successful prepare and immutable bank; no allocation or mutation.
-         */
-        Point2 at(double fraction) const
-        {
-            const auto it = std::lower_bound(fractions.cbegin(), fractions.cend(), fraction);
-            if (it == fractions.cend())
-                return points->last();
-            const int right = int(it - fractions.cbegin());
-            if (*it == fraction || right == 0)
-                return points->at(right);
-            const double t =
-                (fraction - fractions[right - 1]) / (fractions[right] - fractions[right - 1]);
-            return points->at(right - 1) + (points->at(right) - points->at(right - 1)) * t;
-        }
-    };
     BankArc arcA(bankA), arcB(bankB);
     Text error = arcA.prepare(1);
     if (error.isEmpty())
         error = arcB.prepare(2);
     if (!error.isEmpty())
         return fail(error);
+
+    if (p.aspect > 0) {
+        // Midline stations: cross lines perpendicular to the traced midline, cells
+        // aspect × local width / across long. The station-union rule below is not used.
+        MidlineCorridor corridor(p, arcA, arcB, ccw);
+        return corridor.build(maxStations, err, shaping);
+    }
 
     // Exact fraction equality alone coalesces stations. Near fractions must
     // remain distinct to preserve both bends; unrepresentable resulting cells

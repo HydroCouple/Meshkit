@@ -380,6 +380,17 @@ double floorSize(const JobRequest &r, const std::vector<Point2> &nodes,
 // The desktop's StripChecker::misfit: why a strip ring does not fit, or empty. Its corners lie in
 // the domain, its edges are hMin clear of the checker's pieces not owned by `ignore`, and no node,
 // other constraint (owner other than `ignore` and -3, the strip rings) or strip ring lies inside.
+// Ten significant digits, enough to tell state-plane coordinates apart in a message.
+static std::string formatNumber(double v)
+{
+    char text[32];
+    std::snprintf(text, sizeof text, "%.10g", v);
+    return text;
+}
+static std::string formatPoint(Point2 p)
+{
+    return "(" + formatNumber(p.x()) + ", " + formatNumber(p.y()) + ")";
+}
 std::string stripMisfit(const std::vector<Point2> &ring, int ignore, DomainIndex &domain,
                         const Bins &checker, const std::vector<Point2> &nodes,
                         const std::vector<std::vector<Point2>> &rings, double hMin)
@@ -442,7 +453,11 @@ PlacedStrips placeConduitStrips(const JobRequest &r,
         if (w > 0 && o.cells == CellPlan::Triangles)
             fail("strip_width", "Conduit strips are quads: they need CellPlan::AutomaticMixed.");
     }
-    const double scale = o.stripSizeScale;
+    const double scale = o.stripSizeScale, aspect = o.stripAspect;
+    // A strip cell may be aspect times as long as wide; its length is also bounded by the size
+    // along the line (hLine below) and audited against aspect times the size bound.
+    plan::PatchLimits stripLimits = limits;
+    stripLimits.lengthFactor = aspect;
     auto hAt = [&](double x, double y) {
         const double h = maximumSize({{x, y}, {x, y}});
         return h > 0 ? h / scale : 0.;
@@ -578,10 +593,11 @@ PlacedStrips placeConduitStrips(const JobRequest &r,
             const double hLine = std::max(std::min(hOn, std::max(room, hMin)), 1e-12);
             sp = plan::SweptPatch();
             sp.width = w;
-            // Even rows (the line on the middle one), cells no more than twice as long as wide.
+            // Even rows (the line on the middle one), cells no more than `aspect` times as long
+            // as wide, either way.
             sp.across = std::max(2, 2 * int(std::lround(w / (2 * hMid))));
-            sp.across = std::max(sp.across, 2 * int(std::ceil(w / (4 * hLine))));
-            sp.along = std::min(hLine, 2 * w / sp.across);
+            sp.across = std::max(sp.across, 2 * int(std::ceil(w / (2 * aspect * hLine))));
+            sp.along = std::min(hLine, aspect * w / sp.across);
             for (auto q : resampleMinLength(center, .5 * sp.along, .05 * w))
                 sp.centreline.append(q);
             plan::Text error;
@@ -609,7 +625,7 @@ PlacedStrips placeConduitStrips(const JobRequest &r,
         if (err.empty())
             err = plan::validate(pm);
         if (err.empty()) {
-            const auto assessment = plan::assessPlannedPatch(pm, limits);
+            const auto assessment = plan::assessPlannedPatch(pm, stripLimits);
             if (!assessment.ok)
                 err = assessment.reason;
         }
@@ -619,6 +635,10 @@ PlacedStrips placeConduitStrips(const JobRequest &r,
         d.region = -1;
         d.cells = err.empty() ? pm.quads.size() : 0;
         d.reason = err.empty() ? "Preferred conduit strip accepted." : err;
+        if (err.empty() && sp.along < aspect * w / sp.across * (1 - 1e-9))
+            d.reason = "Preferred conduit strip accepted; cells " + formatNumber(sp.along) +
+                       " long, shortened from " + formatNumber(aspect * w / sp.across) +
+                       " by the size along the line.";
         d.disposition = err.empty() ? plan::PatchDisposition::Accepted : plan::PatchDisposition::Triangles;
         out.decisions.push_back(d);
         if (!err.empty())
@@ -1693,14 +1713,24 @@ std::size_t placeBankPairs(const JobRequest &r, const JobRequest &caller,
         plan::BankPairPatch bp;
         bp.bankA = plan::Vector<Point2>(fp.bankA);
         bp.bankB = plan::Vector<Point2>(fp.bankB);
-        // At least two rows, so the street's cross-fall shows; cells no more than twice as long
-        // as wide either way.
+        // At least two rows, so the street's cross-fall shows; cells no more than stripAspect
+        // times as long as wide either way.
+        const double aspect = o.stripAspect;
         bp.across = std::max(2, int(std::lround(fp.width / hMid)));
         bp.across = std::max({bp.across, int(std::ceil(fp.width / hEnds)),
-                              int(std::ceil(fp.width / (2 * hBank)))});
-        bp.along = std::min(hBank, 2 * fp.width / bp.across);
+                              int(std::ceil(fp.width / (aspect * hBank)))});
+        bp.along = std::min(hBank, aspect * fp.width / bp.across);
+        const double requestedAlong = aspect * fp.width / bp.across;
+        const bool midline = o.corridorStations == CorridorStations::Midline;
+        if (midline) {
+            // Midline stations: the cells are aspect times as long as the local width allows,
+            // but no longer than the size beside the banks permits.
+            bp.aspect = std::min(aspect, hBank * bp.across / fp.width);
+            bp.along = 0;
+        }
         plan::Text error;
-        auto pm = plan::makeBankPairPatch(bp, &error);
+        plan::BankPairShaping shaping;
+        auto pm = plan::makeBankPairPatch(bp, &error, &shaping);
         plan::Polygon ring;
         if (error.empty())
             ring = plan::orderedPatchBoundary(pm, &error);
@@ -1713,7 +1743,9 @@ std::size_t placeBankPairs(const JobRequest &r, const JobRequest &caller,
         if (err.empty())
             err = plan::validate(pm);
         if (err.empty()) {
-            const auto assessment = plan::assessPlannedPatch(pm, limits);
+            plan::PatchLimits stripLimits = limits;
+            stripLimits.lengthFactor = aspect;
+            const auto assessment = plan::assessPlannedPatch(pm, stripLimits);
             if (!assessment.ok)
                 err = assessment.reason;
         }
@@ -1722,6 +1754,22 @@ std::size_t placeBankPairs(const JobRequest &r, const JobRequest &caller,
         d.region = -1;
         d.cells = err.empty() ? pm.quads.size() : 0;
         d.reason = err.empty() ? "Preferred bank pair accepted." : err;
+        if (err.empty() && midline)
+            d.reason = "Preferred bank pair accepted; midline stations: " +
+                       std::to_string(shaping.stations) + ", cells " +
+                       formatNumber(shaping.requestedAlong) + " long" +
+                       (bp.aspect < aspect * (1 - 1e-9)
+                            ? " (shortened from " + formatNumber(requestedAlong) +
+                                  " by the size beside the banks)"
+                            : std::string()) +
+                       ", " + std::to_string(shaping.turnLimited) + " shortened by the bend rule, " +
+                       std::to_string(shaping.deviationLimited) +
+                       " by the bank deviation rule; largest turn " +
+                       formatNumber(shaping.largestTurnDegrees) + " degrees.";
+        else if (err.empty() && bp.along < requestedAlong * (1 - 1e-9))
+            d.reason = "Preferred bank pair accepted; cells " + formatNumber(bp.along) +
+                       " long, shortened from " + formatNumber(requestedAlong) +
+                       " by the size beside the banks.";
         d.disposition = err.empty() ? plan::PatchDisposition::Accepted : plan::PatchDisposition::Triangles;
         decisions.push_back(d);
         if (!err.empty())
@@ -1756,17 +1804,6 @@ struct FloorSize {
     std::vector<std::vector<Point2>> preview;
     const LegacyRegions *legacy = nullptr;
 };
-// Ten significant digits, enough to tell state-plane coordinates apart in a message.
-static std::string formatNumber(double v)
-{
-    char text[32];
-    std::snprintf(text, sizeof text, "%.10g", v);
-    return text;
-}
-static std::string formatPoint(Point2 p)
-{
-    return "(" + formatNumber(p.x()) + ", " + formatNumber(p.y()) + ")";
-}
 // One pass of runJob() (see runPasses()): whether its final attempt publishes the Completed
 // event, and for the Legacy pilot pass the terrain pieces that attempt kept (a loop closed) and
 // the planning region of each of its patches.
@@ -1873,6 +1910,8 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         requireFinite(o.coarseningReferenceSize, "ordering reference size", false);
         requireFinite(o.latticeSpacing, "lattice spacing");
         requireFinite(o.stripSizeScale, "strip size scale", false);
+        if (!std::isfinite(o.stripAspect) || o.stripAspect < 1 || o.stripAspect > 5)
+            fail("option", "Strip aspect must be between 1 and 5.");
         requireFinite(o.minimumTerrainLineLength, "minimum terrain line length");
         if (!std::isfinite(o.flatElevation) || o.minimumAngleDegrees > 34 ||
             (o.adjacentRatio > 0 && o.adjacentRatio < 1) || o.coarsenPasses < 0 ||
@@ -1991,6 +2030,30 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 }
             }
         }
+        for (std::size_t zi = 0; zi < request.sizeZones.size(); ++zi) {
+            work.tick();
+            const auto &zone = request.sizeZones[zi];
+            const std::string name =
+                zone.tag.empty() ? "Size zone " + std::to_string(zi) : "Size zone " + zone.tag;
+            if (!std::isfinite(zone.maximumSize) || !(zone.maximumSize > 0))
+                fail("size_zone", name + " needs a positive, finite maximum size.");
+            auto checkRing = [&](const plan::Polygon &ring, const char *what) {
+                if (ring.size() < 3)
+                    fail("size_zone", name + ": " + what + " needs at least three points.");
+                for (const auto &q : ring)
+                    if (!std::isfinite(q.x()) || !std::isfinite(q.y()))
+                        fail("size_zone", name + ": " + what + " has a non-finite point.");
+            };
+            checkRing(zone.ring, "the ring");
+            for (const auto &hole : zone.holes)
+                checkRing(hole, "a hole");
+            if (o.minimumTarget > 0 && zone.maximumSize < o.minimumTarget * (1 - 1e-9))
+                report.warnings.push_back(name + " asks for cells of " +
+                                          formatNumber(zone.maximumSize) +
+                                          ", below the minimum target " +
+                                          formatNumber(o.minimumTarget) +
+                                          ": the minimum target wins there.");
+        }
         // The lines the job would keep, against the request as given (before strips): steps of
         // the size field, and protected from Unified patches.
         std::vector<std::vector<Point2>> preview;
@@ -2033,6 +2096,10 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             // without one.
             for (const auto &line : preview)
                 settings.steps.append(plan::Vector<Point2>(line));
+            // Size zones grade into the field at its gradation; the exact cap below still holds
+            // a zone narrower than the field's grid.
+            for (const auto &zone : request.sizeZones)
+                settings.regions.append({zone.ring, zone.maximumSize, zone.holes});
             if (!sizeField->build(extent, lines, holes, pins, settings))
                 fail("size_field", "Native size field could not be built.");
             const auto prior = providers.maximumSize;
@@ -2041,7 +2108,7 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 return a > 0 && c > 0 ? std::min(a, c) : std::max(a, c);
             };
         }
-        RegionLimits regionLimits(request.quadRegions, work);
+        RegionLimits regionLimits(request.quadRegions, work), zoneLimits(request.sizeZones, work);
         auto maximumSize = [&](const Box2 &bounds) {
             double h = providers.maximumSize ? providers.maximumSize(bounds) : 0;
             if (!std::isfinite(h) || h < 0)
@@ -2051,6 +2118,9 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             const double local = regionLimits.minimum(bounds, work);
             if (local > 0)
                 h = h > 0 ? std::min(h, local) : local;
+            const double zone = zoneLimits.minimum(bounds, work);
+            if (zone > 0)
+                h = h > 0 ? std::min(h, zone) : zone;
             return h;
         };
         auto tolerance = [&](const Box2 &bounds) {
@@ -2865,6 +2935,9 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             if (report.examples.size() < 64)
                 report.examples.push_back({code, cell, measured, allowed});
         };
+        report.zones.clear();
+        for (const auto &zone : request.sizeZones)
+            report.zones.push_back({zone.tag, zone.maximumSize, 0, 0, 0});
         // Cells of regions and fixed patches that do not fit the terrain (fitTerrain false).
         std::vector<char> terrainExempt;
         for (std::size_t pi = 0; pi < planned.patches.size(); ++pi) {
@@ -2898,21 +2971,37 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             sizes[i] = h;
             if (o.minimumTarget > 0 && h < o.minimumTarget * (1 - 1e-9))
                 ++report.belowMinimum;
-            // A quad is as fine as its width, as plan::assessPlannedPatch judges it.
-            double nominal = h;
+            // A quad is as fine as its width, as plan::assessPlannedPatch judges it; its length
+            // is reported, not judged.
+            double nominal = h, length = 0;
             if (cell.count == 4) {
                 double side[4];
                 for (int k = 0; k < 4; ++k) {
                     const auto e = p[(k + 1) % 4] - p[k];
                     side[k] = std::hypot(e.x(), e.y());
                 }
-                nominal = std::min(h, std::min(.5 * (side[0] + side[2]), .5 * (side[1] + side[3])));
+                const double width = std::min(.5 * (side[0] + side[2]), .5 * (side[1] + side[3]));
+                length = std::max(.5 * (side[0] + side[2]), .5 * (side[1] + side[3]));
+                nominal = std::min(h, width);
+                if (width > 0)
+                    report.largestQuadAspect = std::max(report.largestQuadAspect, length / width);
             }
-            const double cap = maximumSize(box(p, cell.count));
+            const auto footprint = box(p, cell.count);
+            const double cap = maximumSize(footprint);
             if (cap > 0 && nominal > cap * (1 + 1e-9)) {
                 ++report.sizeConflicts;
                 example("size", i, nominal, cap);
             }
+            if (cap > 0 && cell.count == 4)
+                report.largestQuadLengthRatio = std::max(report.largestQuadLengthRatio, length / cap);
+            if (!report.zones.empty())
+                zoneLimits.visit(footprint, work, [&](int zi, double) {
+                    auto &zone = report.zones[zi];
+                    ++zone.cells;
+                    zone.largestSize = std::max(zone.largestSize, nominal);
+                    if (nominal > zone.maximumSize * (1 + 1e-9))
+                        ++zone.over;
+                });
             for (int k = 0; k < cell.count; ++k) {
                 const auto e = p[(k + 1) % cell.count] - p[k];
                 const double length = std::hypot(e.x(), e.y());

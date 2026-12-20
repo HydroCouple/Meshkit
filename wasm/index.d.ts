@@ -46,9 +46,23 @@ export interface MeshRequest {
   quadRegions?: {ring: ArrayLike<number>; holes?: ArrayLike<number>[]; attribute?: number;
     mode?: "auto" | "mapped" | "submapped" | "free" | "trianglesOnly"; requireMapped?: boolean; isBackground?: boolean;
     spacing?: number; tag?: string;
+    /** Directional spacing along and across `alongAngleDegrees` (degrees counter-clockwise from +x); setting either makes
+     *  the spacing a hard requirement with no isotropic fallback. */
+    hAlong?: number; hAcross?: number; alongAngleDegrees?: number;
+    /** Limit on the ratio of opposite side means; -1 (default) inherits the global limit, 0 is unbounded. */
+    aspectMax?: number;
+    /** Four ring vertex indices, in ring order, to use as the mapped patch's corners; omitted picks them. */
+    corners?: ArrayLike<number>;
     /** False leaves the region's cells out of the terrain tolerance (no refinement or repair against the terrain, counted
      *  as `terrainExempt`): for a channel whose bed you set after meshing. Default true. */
     fitTerrain?: boolean}[];
+  /**
+   * Size zones: every cell that meets the ring (flat XY, three or more pairs; outside its `holes`) has a nominal size of at
+   * most `maximumSize`. The smallest zone wins where zones overlap; `maximumSize` applies outside them; the zone adds no
+   * constraint (give the outline as a path for that) and chooses no cell type. With `sizeField` the field grades into
+   * the zones. The report lists each zone (`zones`).
+   */
+  sizeZones?: {ring: ArrayLike<number>; holes?: ArrayLike<number>[]; maximumSize: number; tag?: string}[];
   /** Prebuilt quad patches (makeSweptPatch / makeBankPairPatch), inserted as given; refused with `cells: "triangles"`. */
   fixedPatches?: QuadPatch[];
   /**
@@ -70,6 +84,11 @@ export interface MeshRequest {
     terrainTolerance?: number;     // >= 0; positive enables terrain certification (raster required)
     latticeSpacing?: number;       // smallest hexagonal seeding lattice spacing, >= 0 (0 off)
     stripSizeScale?: number;       // size bound ÷ a strip's target cell size, > 0 (1.22 under Legacy sizing)
+    /** Cell shape of conduit and bank-pair strips, length over width, 1..5; default 2 (0.3.3). */
+    stripAspect?: number;
+    /** Station placement of bank-pair strips: "arcFraction" (default, 0.3.3) or "midline" (cross lines perpendicular to the
+     *  corridor midline, cells shortened in bends; the planning decision records the shaping). */
+    corridorStations?: "arcFraction" | "midline";
     minimumTerrainLineLength?: number; // shortest terrain line piece kept, >= 0 (0: four floor sizes)
     /** The terrain tolerance rule: constant (default) or scaled with the footprint's target size (needs terrainTolerance). */
     terrainPolicy?: {mode?: "constant" | "targetSize"; referenceSize?: number; minimumTolerance?: number; maximumTolerance?: number};
@@ -120,6 +139,12 @@ export interface MeshReport {
   terrainExempt: number;
   /** Advisory notes that did not stop the job, e.g. coordinates that look like longitude and latitude in degrees. */
   warnings: string[];
+  /** Quads: the largest length over width, and the largest length over the size bound at the cell (a quad's nominal size
+   *  for the audit is its width; its length is only reported). 0 without quads. */
+  largestQuadAspect: number; largestQuadLengthRatio: number;
+  /** One entry per `sizeZones` entry, in order: the cells that meet the zone, the largest nominal size among them and how
+   *  many exceed the zone's maximum. */
+  zones: {tag: string; maximumSize: number; largestSize: number; cells: number; over: number}[];
   sharedSides: number;
   /** Patch planning decisions: the region's tag (or "region:<index>"), why, and what it became. */
   planning: {source: string; reason: string; region: number; required: boolean;
@@ -146,6 +171,9 @@ export interface QuadPatch {ok?: true; xy: ArrayLike<number>; quads: ArrayLike<n
   /** As a fixed patch: false leaves its cells out of the terrain tolerance (see quadRegions). Default true. */
   fitTerrain?: boolean}
 export type PatchResult = (QuadPatch & {ok: true}) | {ok: false; status: string; message: string};
+/** How makeBankPairPatch shaped a midline-station patch; zeros for the arc-fraction rule. */
+export interface BankPairShaping {stations: number; turnLimited: number; deviationLimited: number; requestedAlong: number;
+  shortestAlong: number; meanAspect: number; largestTurnDegrees: number}
 /** A node grid like `raster`: nodes west to east, then south to north; NaN heights unknown. */
 export interface TerrainGrid {columns: number; rows: number; x: number; y: number; dx: number; dy: number; heights: ArrayLike<number>}
 export type TerrainLinesResult = {ok: true; lines: Float64Array[]} | {ok: false; status: string; message: string};
@@ -221,10 +249,22 @@ export type SimplificationResult =
 export default function createMeshKit(options?: {locateFile?: (name: string) => string}):
   Promise<{
     runJob(request: MeshRequest): MeshResult;
-    /** A swept corridor: the centerline (flat XY) offset ±width/2, `across` quads per station, stations every `along` (0: at vertices). */
-    makeSweptPatch(spec: {centreline: ArrayLike<number>; width: number; across: number; along?: number; tag?: string}): PatchResult;
-    /** A bank-pair corridor: `across` quads between two bank polylines (flat XY), stations every `along` on the longer bank. */
-    makeBankPairPatch(spec: {bankA: ArrayLike<number>; bankB: ArrayLike<number>; across: number; along?: number; tag?: string}): PatchResult;
+    /**
+     * A swept corridor: the centerline (flat XY) offset ±width/2, `across` quads per station, stations every `along`
+     * (0: at vertices); `aspect` > 0 (at most 8) sets the station spacing to aspect × width / across instead (then `along`
+     * must be 0).
+     */
+    makeSweptPatch(spec: {centreline: ArrayLike<number>; width: number; across: number; along?: number; aspect?: number; tag?: string}): PatchResult;
+    /**
+     * A bank-pair corridor: `across` quads between two bank polylines (flat XY). With `along` (and no `aspect`) the
+     * stations are the union of the banks' vertices by arc fraction, subdivided to `along`. With `aspect` > 0 (at most 8,
+     * `along` 0) the stations are midline stations: cross lines perpendicular to the corridor midline meeting both banks,
+     * cells aspect × local width / across long, shortened where the midline turns by more than `maximumTurnDegrees`
+     * (default 15) over one cell or where a bank chord would leave a bank vertex more than `bankDeviation` (default a tenth
+     * of the local width) away; the result's `shaping` says how many stations each rule added.
+     */
+    makeBankPairPatch(spec: {bankA: ArrayLike<number>; bankB: ArrayLike<number>; across: number; along?: number; aspect?: number;
+      maximumTurnDegrees?: number; bankDeviation?: number; tag?: string}): PatchResult & {shaping?: BankPairShaping};
     /**
      * The desktop's terrain break-line detector: lines (flat XY; a loop repeats its first point) where the grid bends
      * sharply. `tolerance` (> 0, Z units) is the break strength a line must reach; it grows through nodes of at least

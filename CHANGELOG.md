@@ -1,10 +1,55 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-20
 
-Fixes for the four problems a downstream river-channel mesher reported against
-0.3.3, with the longitude/latitude note they asked for. Meshes that did not hit
-them are unchanged.
+Size zones, exact region caps and corridor cell shape, with fixes for the four
+problems a downstream river-channel mesher reported against 0.3.3 and the
+longitude/latitude note they asked for. Default options leave existing meshes
+unchanged, except that a quad region's spacing now caps only the cells that
+meet its ring rather than its bounding box.
+
+Added (zones and shape):
+
+- `JobRequest::sizeZones` (Python `size_zones`, WebAssembly `sizeZones`): a
+  polygon with holes and a maximum nominal cell size inside, for triangles and
+  quads alike. The smallest zone wins where they overlap; the zones grade into
+  a size field; a zone below the minimum target is noted in the warnings.
+  `JobReport::zones` (`zones`) counts each zone's cells, their largest size
+  and how many exceed the zone. A zone adds no constraint and chooses no cell
+  type.
+- `plan::regionMeetsBox` and `plan::ringMeetsBox`: a footprint meets a region
+  where it crosses or lies inside the ring and outside its holes. The size
+  field's region overrides (`plan::SizeFieldOptions::Region`, now with
+  `holes`), the job's quad-region spacing caps and the new zones all use it,
+  so a concave, holed or diagonal region no longer refines the ground inside
+  its bounding box, and a region narrower than a cell still binds the cells it
+  crosses. `MeshGenerator::addSizeZone` brings zones to the Qt generator.
+- `JobOptions::stripAspect` (`strip_aspect`, `stripAspect`; 1 to 5, default 2,
+  the fixed 2 of 0.3.3): the length over width of conduit-strip and bank-pair
+  cells. The size along the line still caps the length, and the planning
+  decision says when it did.
+- `JobOptions::corridorStations` (`corridor_stations`, `corridorStations`):
+  `Midline` places bank-pair stations on cross lines perpendicular to the
+  corridor midline, `stripAspect` times the local width over the rows apart,
+  shortened where the midline turns by more than 15 degrees over one cell or a
+  bank chord would leave a bank vertex more than a tenth of the width away.
+  The default, `ArcFraction`, is 0.3.3's rule. `plan::BankPairPatch` gained
+  `aspect`, `maximumTurnDegrees` and `bankDeviation`, `plan::SweptPatch`
+  gained `aspect`, and `plan::makeBankPairPatch` reports a
+  `plan::BankPairShaping` (stations, how many the bend and deviation rules
+  shortened, the largest turn). Python gained `make_swept_patch`,
+  `make_bank_pair_patch`, `fixed_patches` and `strip_widths`; the WebAssembly
+  builders take the same fields and return `shaping`.
+- `JobReport::largestQuadAspect` and `largestQuadLengthRatio`
+  (`largest_quad_aspect`, `largest_quad_length_ratio`): the largest quad
+  length over width, and over the size bound at the cell.
+  `plan::PatchLimits::lengthFactor` bounds a mapped cell's length; the job
+  sets it to the strip aspect for strips and leaves regions and fixed patches
+  unbounded.
+- Python options `lattice_spacing`, `strip_size_scale`, `patch_routing` and
+  `quads_between_breaklines`, and WebAssembly quad-region fields `hAlong`,
+  `hAcross`, `alongAngleDegrees`, `aspectMax` and `corners`, which the native
+  API already had.
 
 Fixed:
 
@@ -30,7 +75,7 @@ Fixed:
   `query()`, the rule the desktop and the WebAssembly line-ranking sampler
   already applied.
 
-Added:
+Added (0.3.3 feedback):
 
 - `plan::QuadRegion::fitTerrain` and `plan::PatchMesh::fitTerrain` (Python
   `fit_terrain`, WebAssembly `fitTerrain`; default true). False leaves the

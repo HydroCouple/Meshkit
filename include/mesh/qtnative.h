@@ -1038,7 +1038,7 @@ inline n::MeshResult native(const MeshResult &m)
  * counterpart.
  *
  * Every field is copied: the scalars and the terrainSizeAt callback as they are, each regions and
- * terrainRegions entry as its converted ring and h, and steps element by element.
+ * terrainRegions entry as its converted ring, h and holes, and steps element by element.
  * @param[in] o Options to convert.
  * @return Native options holding copies of every field.
  */
@@ -1053,10 +1053,16 @@ inline n::SizeFieldOptions native(const SizeFieldOptions &o)
     out.maxSize = o.maxSize;
     out.terrainSizeAt = o.terrainSizeAt;
     out.steps = native(o.steps);
-    for (auto r : o.regions)
-        out.regions.append({native(r.ring), r.h});
-    for (auto r : o.terrainRegions)
-        out.terrainRegions.append({native(r.ring), r.h});
+    auto region = [](const SizeFieldOptions::Region &r) {
+        n::SizeFieldOptions::Region out{native(r.ring), r.h};
+        for (const auto &hole : r.holes)
+            out.holes.append(native(hole));
+        return out;
+    };
+    for (const auto &r : o.regions)
+        out.regions.append(region(r));
+    for (const auto &r : o.terrainRegions)
+        out.terrainRegions.append(region(r));
     return out;
 }
 /**

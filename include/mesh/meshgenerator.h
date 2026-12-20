@@ -473,6 +473,32 @@ public:
      */
     void addQuadRegion(const QuadRegion &region);
     /**
+     * @brief Append a copied size zone: cells that meet the ring (outside its holes) are no
+     * larger than maximumSize.
+     * @param[in] ring Borrowed ring of 3 or more distinct finite points in the mesh XY frame,
+     * closed implicitly (a repeated first point is accepted), unchanged.
+     * @param[in] holes Borrowed rings inside @p ring where the cap does not apply, each of 3 or
+     * more distinct finite points; may be empty. Unchanged.
+     * @param[in] maximumSize Largest nominal cell size (equilateral edge, XY units) where a cell
+     * meets the zone; finite and > 0.
+     * @param[in] followOutline False (default): no constraint is added, so cell edges need not
+     * follow the outline. True: the ring and every hole ring become constraint loops with
+     * marker 0, handled like addConstraintSegment() inputs (joined, listed in boundaryEdges,
+     * bounding region tags).
+     *
+     * @details A size zone adds no quad candidate and no tag. Validation is deferred to
+     * generate(), which fails with errorMsg for a non-finite coordinate, a ring or hole of fewer
+     * than 3 distinct vertices, or a maximum size that is not finite and > 0. Zones join the
+     * quad-region spacing overrides of the size function: the point-sampled target inside the
+     * ring and outside its holes is at most maximumSize, and with GenerationOptions::
+     * verifiedSizing and no RefineHook::footprintMaximumSize every triangle whose bounding box
+     * meets the zone (plan::regionMeetsBox(), not the zone's bounding box) is capped by it.
+     * Overlapping zones take the smallest size. The outline is not a seed of a caller's graded
+     * size field: with a RefineHook the caller's field decides the near-feature refinement.
+     */
+    void addSizeZone(const QPolygonF &ring, const QVector<QPolygonF> &holes, double maximumSize,
+                     bool followOutline = false);
+    /**
      * @brief Replace owned dense noncoupling terrain line inputs.
      * @param[in] lines Borrowed polylines in mesh XY frame, unchanged; closed loops repeat first
      * point. Preparation filters nonfinite/repeated samples, trims/simplifies/splits/culls lines
@@ -658,6 +684,20 @@ private:
     QVector<RegionMarker> m_regions;
     QVector<PatchMesh> m_patches;
     QVector<QuadRegion> m_quadRegions;
+    /// One addSizeZone() call, as given; cleaned and validated by generate().
+    struct SizeZone {
+        QPolygonF ring;
+        QVector<QPolygonF> holes;
+        double maximumSize = 0;
+        bool followOutline = false;
+    };
+    QVector<SizeZone> m_sizeZones;
+    /**
+     * @brief m_segments plus a closed marker-0 loop for the ring and each hole of every zone
+     * with followOutline (closing duplicate and repeated points removed; a loop left with fewer
+     * than 3 vertices is skipped, generate() reports it).
+     */
+    [[nodiscard]] QVector<ConstraintSegment> constraintSegmentsWithZoneOutlines() const;
     QVector<QVector<QPointF>> m_terrainLines;
     mutable QVector<QVector<QPointF>> m_acceptedTerrainLines;
     mutable QVector<QuadRegionReport> m_quadReports;

@@ -323,7 +323,13 @@ JobOptions options(PyObject *d)
              "limits",
              "automatic_blocks",
              "maximum_patch_cells",
-             "maximum_automatic_blocks"});
+             "maximum_automatic_blocks",
+             "lattice_spacing",
+             "strip_size_scale",
+             "strip_aspect",
+             "corridor_stations",
+             "patch_routing",
+             "quads_between_breaklines"});
     JobOptions o;
     if (auto v = field(d, "cells")) {
         auto type = string(v);
@@ -353,6 +359,28 @@ JobOptions options(PyObject *d)
     BOOL(d, "automatic_blocks", o.automaticBlocks);
     INT(d, "maximum_patch_cells", o.maximumPatchCells);
     INT(d, "maximum_automatic_blocks", o.maximumAutomaticBlocks);
+    REAL(d, "lattice_spacing", o.latticeSpacing);
+    REAL(d, "strip_size_scale", o.stripSizeScale);
+    REAL(d, "strip_aspect", o.stripAspect);
+    BOOL(d, "quads_between_breaklines", o.quadsBetweenBreaklines);
+    if (auto v = field(d, "corridor_stations")) {
+        auto type = string(v);
+        if (type == "arc_fraction")
+            o.corridorStations = CorridorStations::ArcFraction;
+        else if (type == "midline")
+            o.corridorStations = CorridorStations::Midline;
+        else
+            invalid("corridor_stations must be arc_fraction or midline.");
+    }
+    if (auto v = field(d, "patch_routing")) {
+        auto type = string(v);
+        if (type == "unified")
+            o.patchRouting = PatchRouting::Unified;
+        else if (type == "legacy")
+            o.patchRouting = PatchRouting::Legacy;
+        else
+            invalid("patch_routing must be unified or legacy.");
+    }
     if (auto v = field(d, "coarsening_order")) {
         auto type = string(v);
         if (type == "legacy_flatness")
@@ -368,10 +396,154 @@ JobOptions options(PyObject *d)
         o.limits = limits(v);
     return o;
 }
+// A quad patch as make_swept_patch / make_bank_pair_patch return it: xy rows, quads of four
+// local indices, boundary segments of two, a tag and fit_terrain.
+plan::PatchMesh patchMesh(PyObject *d)
+{
+    keys(d, {"ok", "xy", "quads", "boundary", "tag", "fit_terrain", "shaping"});
+    plan::PatchMesh pm;
+    auto xy = field(d, "xy"), quads = field(d, "quads"), boundary = field(d, "boundary");
+    if (!xy || !quads || !boundary)
+        invalid("A fixed patch needs xy, quads and boundary.");
+    pm.xy = plan::Vector<Point2>(points(xy));
+    const auto n = pm.xy.size();
+    each(quads, [&](PyObject *row) {
+        auto v = integers<int>(row);
+        if (v.size() != 4)
+            invalid("A patch quad needs four vertex indices.");
+        for (int k : v)
+            if (k < 0 || k >= n)
+                invalid("A patch quad index is out of range.");
+        plan::MeshTriangle q;
+        q.v0 = v[0];
+        q.v1 = v[1];
+        q.v2 = v[2];
+        q.v3 = v[3];
+        pm.quads.append(q);
+    });
+    each(boundary, [&](PyObject *row) {
+        auto v = integers<int>(row);
+        if (v.size() != 2 || v[0] < 0 || v[1] < 0 || v[0] >= n || v[1] >= n)
+            invalid("A patch boundary segment needs two vertex indices in range.");
+        pm.boundarySegments.append(std::make_pair(v[0], v[1]));
+    });
+    if (auto value = field(d, "tag"))
+        pm.tag = string(value);
+    BOOL(d, "fit_terrain", pm.fitTerrain);
+    return pm;
+}
+PyObject *patchDict(const plan::PatchMesh &pm, const plan::BankPairShaping *shaping)
+{
+    Ref d(PyDict_New());
+    if (!d.p)
+        throw PythonError{};
+    put(d.p, "ok", PyBool_FromLong(1));
+    Ref xy(PyList_New(0));
+    for (const auto &q : pm.xy) {
+        Ref row(Py_BuildValue("[d,d]", q.x(), q.y()));
+        checked(row.p && PyList_Append(xy.p, row.p) == 0);
+    }
+    checked(PyDict_SetItemString(d.p, "xy", xy.p) == 0);
+    Ref quads(PyList_New(0));
+    for (const auto &c : pm.quads) {
+        Ref row(Py_BuildValue("[i,i,i,i]", c.v0, c.v1, c.v2, c.v3));
+        checked(row.p && PyList_Append(quads.p, row.p) == 0);
+    }
+    checked(PyDict_SetItemString(d.p, "quads", quads.p) == 0);
+    Ref boundary(PyList_New(0));
+    for (const auto &s : pm.boundarySegments) {
+        Ref row(Py_BuildValue("[i,i]", s.first, s.second));
+        checked(row.p && PyList_Append(boundary.p, row.p) == 0);
+    }
+    checked(PyDict_SetItemString(d.p, "boundary", boundary.p) == 0);
+    put(d.p, "tag", PyUnicode_FromString(std::string(pm.tag).c_str()));
+    if (shaping)
+        put(d.p, "shaping",
+            Py_BuildValue("{s:i,s:i,s:i,s:d,s:d,s:d,s:d}", "stations", shaping->stations,
+                          "turn_limited", shaping->turnLimited, "deviation_limited",
+                          shaping->deviationLimited, "requested_along", shaping->requestedAlong,
+                          "shortest_along", shaping->shortestAlong, "mean_aspect",
+                          shaping->meanAspect, "largest_turn_degrees",
+                          shaping->largestTurnDegrees));
+    return d.release();
+}
+PyObject *patchFailure(const plan::Text &error)
+{
+    return Py_BuildValue("{s:O,s:s}", "ok", Py_False, "message", std::string(error).c_str());
+}
+PyObject *makeSweptPatch(PyObject *, PyObject *args, PyObject *kw)
+{
+    PyObject *spec;
+    static const char *names[] = {"spec", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "O", const_cast<char **>(names), &spec))
+        return nullptr;
+    try {
+        keys(spec, {"centreline", "width", "across", "along", "aspect", "tag"});
+        plan::SweptPatch p;
+        auto line = field(spec, "centreline");
+        if (!line)
+            invalid("A swept patch needs a centreline.");
+        p.centreline = plan::Vector<Point2>(points(line));
+        REAL(spec, "width", p.width);
+        INT(spec, "across", p.across);
+        REAL(spec, "along", p.along);
+        REAL(spec, "aspect", p.aspect);
+        if (auto value = field(spec, "tag"))
+            p.tag = string(value);
+        if (auto error = plan::validate(p); !error.empty())
+            return patchFailure(error);
+        plan::Text error;
+        const auto pm = plan::makeSweptPatch(p, &error);
+        if (!error.empty())
+            return patchFailure(error);
+        return patchDict(pm, nullptr);
+    } catch (const PythonError &) {
+        return nullptr;
+    } catch (const std::exception &e) {
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+        return nullptr;
+    }
+}
+PyObject *makeBankPairPatch(PyObject *, PyObject *args, PyObject *kw)
+{
+    PyObject *spec;
+    static const char *names[] = {"spec", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "O", const_cast<char **>(names), &spec))
+        return nullptr;
+    try {
+        keys(spec, {"bank_a", "bank_b", "across", "along", "aspect", "maximum_turn_degrees",
+                    "bank_deviation", "tag"});
+        plan::BankPairPatch p;
+        auto a = field(spec, "bank_a"), b = field(spec, "bank_b");
+        if (!a || !b)
+            invalid("A bank-pair patch needs bank_a and bank_b.");
+        p.bankA = plan::Vector<Point2>(points(a));
+        p.bankB = plan::Vector<Point2>(points(b));
+        INT(spec, "across", p.across);
+        REAL(spec, "along", p.along);
+        REAL(spec, "aspect", p.aspect);
+        REAL(spec, "maximum_turn_degrees", p.maximumTurnDegrees);
+        REAL(spec, "bank_deviation", p.bankDeviation);
+        if (auto value = field(spec, "tag"))
+            p.tag = string(value);
+        plan::Text error;
+        plan::BankPairShaping shaping;
+        const auto pm = plan::makeBankPairPatch(p, &error, &shaping);
+        if (!error.empty())
+            return patchFailure(error);
+        return patchDict(pm, &shaping);
+    } catch (const PythonError &) {
+        return nullptr;
+    } catch (const std::exception &e) {
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+        return nullptr;
+    }
+}
 JobRequest request(PyObject *d)
 {
     keys(d, {"points", "paths", "options", "metadata", "point_ids", "point_markers",
-             "point_elevations", "quad_regions", "region_seeds", "labels", "size_field"});
+             "point_elevations", "quad_regions", "region_seeds", "labels", "size_field",
+             "size_zones", "fixed_patches", "strip_widths"});
     JobRequest r;
     auto source = field(d, "points");
     if (!source)
@@ -480,6 +652,25 @@ JobRequest request(PyObject *d)
                 each(value, [&](PyObject *hole) { q.holes.append(plan::Polygon(points(hole))); });
             r.quadRegions.push_back(std::move(q));
         });
+    if (auto v = field(d, "size_zones"))
+        each(v, [&](PyObject *p) {
+            keys(p, {"ring", "holes", "maximum_size", "tag"});
+            SizeZone z;
+            auto ring = field(p, "ring");
+            if (!ring)
+                invalid("Size zone ring required.");
+            z.ring = plan::Polygon(points(ring));
+            REAL(p, "maximum_size", z.maximumSize);
+            if (auto value = field(p, "tag"))
+                z.tag = string(value);
+            if (auto value = field(p, "holes"))
+                each(value, [&](PyObject *hole) { z.holes.append(plan::Polygon(points(hole))); });
+            r.sizeZones.push_back(std::move(z));
+        });
+    if (auto v = field(d, "fixed_patches"))
+        each(v, [&](PyObject *p) { r.fixedPatches.push_back(patchMesh(p)); });
+    if (auto v = field(d, "strip_widths"))
+        r.stripWidths = reals(v);
     if (auto v = field(d, "size_field")) {
         keys(v, {"near_size", "gradation", "max_size", "max_grid_cells", "area_floor", "regions",
                  "terrain_regions"});
@@ -600,6 +791,16 @@ PyObject *report(const JobReport &r)
     put(d.p, "constraint_audit_passed", PyBool_FromLong(r.constraintAuditPassed));
     put(d.p, "largest_adjacent_ratio", PyFloat_FromDouble(r.largestAdjacentRatio));
     put(d.p, "largest_terrain_ratio", PyFloat_FromDouble(r.largestTerrainRatio));
+    put(d.p, "largest_quad_aspect", PyFloat_FromDouble(r.largestQuadAspect));
+    put(d.p, "largest_quad_length_ratio", PyFloat_FromDouble(r.largestQuadLengthRatio));
+    Ref zones(PyList_New(0));
+    for (const auto &z : r.zones) {
+        Ref row(Py_BuildValue("{s:s,s:d,s:d,s:K,s:K}", "tag", z.tag.c_str(), "maximum_size",
+                              z.maximumSize, "largest_size", z.largestSize, "cells",
+                              (unsigned long long)z.cells, "over", (unsigned long long)z.over));
+        checked(row.p && PyList_Append(zones.p, row.p) == 0);
+    }
+    checked(PyDict_SetItemString(d.p, "zones", zones.p) == 0);
     Ref decisions(PyList_New(0));
     for (const auto &v : r.planning) {
         if (PyList_GET_SIZE(decisions.p) >= 256)
@@ -1356,6 +1557,10 @@ PyMethodDef methods[] = {
     {"write", reinterpret_cast<PyCFunction>(writeFile), METH_VARARGS | METH_KEYWORDS, nullptr},
     {"prepare_sources", reinterpret_cast<PyCFunction>(prepare), METH_VARARGS | METH_KEYWORDS,
      nullptr},
+    {"make_swept_patch", reinterpret_cast<PyCFunction>(makeSweptPatch),
+     METH_VARARGS | METH_KEYWORDS, nullptr},
+    {"make_bank_pair_patch", reinterpret_cast<PyCFunction>(makeBankPairPatch),
+     METH_VARARGS | METH_KEYWORDS, nullptr},
     {"capabilities", capabilities, METH_NOARGS, nullptr},
     {nullptr}};
 PyModuleDef module = {PyModuleDef_HEAD_INIT, "_meshkit",

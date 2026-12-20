@@ -229,7 +229,8 @@ PatchAssessment assessPlannedPatch(const PatchMesh &patch, const PatchLimits &li
         return out;
     };
     for (double value : {limits.minimumEdge, limits.minimumAngleDegrees, limits.maximumAspect,
-                         limits.alongSize, limits.acrossSize, limits.terrainTolerance})
+                         limits.alongSize, limits.acrossSize, limits.terrainTolerance,
+                         limits.lengthFactor})
         if (!std::isfinite(value) || value < 0)
             return fail("Invalid patch limit.");
     if (!std::isfinite(limits.alongAngleDegrees) || limits.minimumAngleDegrees >= 180 ||
@@ -295,17 +296,26 @@ PatchAssessment assessPlannedPatch(const PatchMesh &patch, const PatchLimits &li
         if (cap > 0) {
             // A rectangular cell is as fine as its width: a 3:1 channel cell beside a fine zone
             // is accepted when its width fits, where its equal-area side would not (feedback on
-            // 0.3.3, 2026-12-20). Its length is not bounded here.
+            // 0.3.3, 2026-12-20). Its length is bounded only by lengthFactor (a strip's aspect).
             double side[4];
             for (int k = 0; k < 4; ++k)
                 side[k] = Line2(p[k], p[(k + 1) % 4]).length();
-            const double width = std::min(.5 * (side[0] + side[2]), .5 * (side[1] + side[3]));
+            const double width = std::min(.5 * (side[0] + side[2]), .5 * (side[1] + side[3])),
+                         length = std::max(.5 * (side[0] + side[2]), .5 * (side[1] + side[3]));
             const double nominal = std::min(std::sqrt(quality.area), width);
             if (nominal > cap * (1 + 1e-9))
                 return fail(Text("Mapped cell %1 exceeds its footprint size limit: size %2, width "
                                  "%3, limit %4.")
                                 .arg(i, formatNumber(std::sqrt(quality.area)))
                                 .arg(formatNumber(width), formatNumber(cap)),
+                            true);
+            if (limits.lengthFactor > 0 && length > limits.lengthFactor * cap * (1 + 1e-9))
+                return fail(Text("Mapped cell %1 exceeds its length limit: length %2, limit %3 "
+                                 "(%4 times the size bound %5).")
+                                .arg(i, formatNumber(length))
+                                .arg(formatNumber(limits.lengthFactor * cap),
+                                     formatNumber(limits.lengthFactor))
+                                .arg(formatNumber(cap)),
                             true);
         }
         if (limits.terrainTolerance > 0 || limits.terrainToleranceForFootprint) {

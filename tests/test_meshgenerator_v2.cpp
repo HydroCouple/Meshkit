@@ -572,6 +572,138 @@ private slots:
     }
 
     /**
+     * @brief Verify a size zone caps cells where they meet its ring, not throughout its bounding
+     * box, adds no constraint unless asked, and composes with an overlapping smaller zone.
+     * @note 80 by 80 domain, uniform h = 16, verified sizing; a diamond zone of maximum size 4.
+     * Every triangle whose centroid is in the diamond has nominal size <= 4 * 1.05; in the
+     * corners of its bounding box 12 or more units outside the ring the largest triangle
+     * exceeds 8 and at least three quarters exceed the cap; no diamond vertex is a mesh vertex
+     * and no boundary edge runs along the outline. With followOutline all 4 vertices are mesh
+     * vertices and boundary edges cover the outline's full length. A second zone of size 2 caps
+     * the overlap at 2 * 1.05. A two-point zone fails generate() with a message.
+     */
+    void sizeZoneCapsOnlyInsideTheRing()
+    {
+        const QPolygonF diamond({QPointF(40, 8), QPointF(72, 40), QPointF(40, 72), QPointF(8, 40)});
+        // Signed distance to the diamond |x - 40| + |y - 40| = 32, negative inside.
+        const auto diamondDistance = [](const QPointF &p) {
+            return (std::abs(p.x() - 40) + std::abs(p.y() - 40) - 32) / std::sqrt(2.0);
+        };
+        const auto nominal = [](double area) { return std::sqrt(area / 0.4330127018922193); };
+        // Total length of the boundary edges that run along the diamond's outline.
+        const auto outlineCovered = [&](const MeshResult &m) {
+            const auto onOutline = [&](const QPointF &p) {
+                return std::abs(diamondDistance(p)) < 1e-6;
+            };
+            double covered = 0;
+            for (const mesh::MeshEdge &e : m.boundaryEdges) {
+                const QPointF a = m.vertices[e.v0].xy, b = m.vertices[e.v1].xy;
+                if (onOutline(a) && onOutline(b) && onOutline((a + b) / 2))
+                    covered += std::hypot(b.x() - a.x(), b.y() - a.y());
+            }
+            return covered;
+        };
+        const auto diamondVertexHits = [&](const MeshResult &m) {
+            int hits = 0;
+            for (const mesh::MeshVertex &v : m.vertices)
+                for (const QPointF &c : diamond)
+                    if (std::hypot(v.xy.x() - c.x(), v.xy.y() - c.y()) < 1e-6)
+                        ++hits;
+            return hits;
+        };
+        const QPolygonF overlap(
+            {QPointF(40, 24), QPointF(72, 24), QPointF(72, 56), QPointF(40, 56)});
+        const auto run = [&](bool followOutline, bool secondZone) {
+            MeshGenerator g;
+            g.setDomain(rect(0, 0, 80, 80));
+            g.addSizeZone(diamond, {}, 4, followOutline);
+            if (secondZone)
+                g.addSizeZone(overlap, {}, 2);
+            GenerationOptions o;
+            o.maxArea = 0.4330127018922193 * 16.0 * 16.0; // h = 16
+            o.minCellSize = 1;
+            o.verifiedSizing = true;
+            g.setOptions(o);
+            const MeshResult m = g.generate();
+            return m;
+        };
+        // Every cell in the diamond is capped. The corners of its bounding box (8..72)² that lie
+        // 12 or more units outside the ring are not: a cap by bounding box would hold every
+        // cell there at 4, while refinement's own grading lets them grow towards 16.
+        const auto checkSizes = [&](const MeshResult &m, bool secondZone) {
+            int inside = 0, corners = 0, cornersAboveCap = 0, overlapping = 0;
+            double cornerMax = 0;
+            for (const mesh::MeshTriangle &t : m.triangles) {
+                const mesh::CellGeom cg = mesh::cellGeom(m.vertices, t);
+                const double d = diamondDistance(cg.centroid), h = nominal(cg.area);
+                const QByteArray where = QStringLiteral("centroid (%1, %2) h=%3")
+                                             .arg(cg.centroid.x())
+                                             .arg(cg.centroid.y())
+                                             .arg(h)
+                                             .toUtf8();
+                if (d < 0) {
+                    QVERIFY2(h <= 4 * 1.05, where.constData());
+                    ++inside;
+                    if (secondZone && overlap.containsPoint(cg.centroid, Qt::OddEvenFill)) {
+                        QVERIFY2(h <= 2 * 1.05, where.constData());
+                        ++overlapping;
+                    }
+                } else if (d >= 12 && diamond.boundingRect().contains(cg.centroid)) {
+                    ++corners;
+                    cornerMax = std::max(cornerMax, h);
+                    if (h > 4 * 1.05)
+                        ++cornersAboveCap;
+                }
+            }
+            QVERIFY(inside > 100);
+            if (secondZone) {
+                // The second zone sits in the diamond's bounding box and grades the corner cells
+                // near it itself, so only the overlap is judged here.
+                QVERIFY(overlapping > 50);
+                return;
+            }
+            QVERIFY(corners > 0);
+            QVERIFY2(cornerMax > 8, qPrintable(QString::number(cornerMax)));
+            QVERIFY2(4 * cornersAboveCap >= 3 * corners,
+                     qPrintable(QStringLiteral("%1 of %2").arg(cornersAboveCap).arg(corners)));
+        };
+
+        MeshResult m = run(false, false);
+        QVERIFY2(m.ok, qPrintable(m.errorMsg));
+        QCOMPARE(missingConstraintEdges(m), 0);
+        checkSizes(m, false);
+        // No constraint: fewer than a quarter of the 4 diamond vertices are mesh vertices and
+        // no boundary edge follows the outline.
+        QVERIFY(diamondVertexHits(m) < 1);
+        QVERIFY(outlineCovered(m) < 1e-6);
+
+        m = run(true, false);
+        QVERIFY2(m.ok, qPrintable(m.errorMsg));
+        QCOMPARE(missingConstraintEdges(m), 0);
+        checkSizes(m, false);
+        QCOMPARE(diamondVertexHits(m), 4);
+        const double perimeter = 4 * 32 * std::sqrt(2.0);
+        QVERIFY2(std::abs(outlineCovered(m) - perimeter) < 1e-6,
+                 qPrintable(QString::number(outlineCovered(m))));
+
+        m = run(false, true);
+        QVERIFY2(m.ok, qPrintable(m.errorMsg));
+        checkSizes(m, true);
+
+        // An unusable zone is refused with a message, not meshed around.
+        MeshGenerator bad;
+        bad.setDomain(rect(0, 0, 80, 80));
+        bad.addSizeZone(QPolygonF({QPointF(1, 1), QPointF(2, 2)}), {}, 4);
+        GenerationOptions o;
+        o.maxArea = 0.4330127018922193 * 16.0 * 16.0;
+        bad.setOptions(o);
+        const MeshResult refused = bad.generate();
+        QVERIFY(!refused.ok);
+        QVERIFY2(refused.errorMsg.contains(QStringLiteral("size zone")),
+                 qPrintable(refused.errorMsg));
+    }
+
+    /**
      * @brief Verify a rotated rectangular region maps 200 aligned quads while an L region falls
      * back with explanation.
      * @note 80 by 40 rectangle at 30 degrees/spacing 4, edges within.5 degree, no other quads; L
