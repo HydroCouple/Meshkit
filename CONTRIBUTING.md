@@ -43,7 +43,7 @@ MeshKit is a community-driven open source project. All contributors are welcome 
 
 The Technical Manager is responsible for:
 
-- Maintaining the integrity and health of the `main` branch and any release or experimental branches.
+- Maintaining the integrity and health of the `main` and `dev` branches and any release or experimental branches.
 - Setting and enforcing coding standards, testing requirements, and documentation guidelines.
 - Triaging issues and pull requests in a timely manner.
 - Making final decisions on merges, releases, and branch management.
@@ -140,8 +140,8 @@ The version is declared in two places that must agree: `project(MeshKit VERSION 
 
 ### Making a release
 
-1. On `main`, set the new version in `CMakeLists.txt` (`project(MeshKit VERSION X.Y.Z …)`) and in `setup.py` (`version="X.Y.Z"`, or the PEP 440 form of a pre-release such as `1.0.0b1`; CMake carries only `X.Y.Z`), and move the **Unreleased** entries of [CHANGELOG.md](./CHANGELOG.md) under an `X.Y.Z` heading.
-2. Commit, tag that commit `vX.Y.Z` (e.g., `git tag -a v0.3.0 -m "MeshKit 0.3.0"`), and push the commit and the tag. The release workflow refuses a tag that does not match both files, then publishes the wheels and the sdist.
+1. On `dev`, set the new version in `CMakeLists.txt` (`project(MeshKit VERSION X.Y.Z …)`) and in `setup.py` (`version="X.Y.Z"`, or the PEP 440 form of a pre-release such as `1.0.0b1`; CMake carries only `X.Y.Z`), move the **Unreleased** entries of [CHANGELOG.md](./CHANGELOG.md) under an `X.Y.Z` heading, commit, and push `dev`.
+2. Once CI passes on `dev`, bring `dev` into `main` (a fast-forward), tag that commit `vX.Y.Z` (e.g., `git tag -a v0.3.0 -m "MeshKit 0.3.0"`), and push `main` and the tag. The release workflow refuses a tag that does not match both files, then publishes the wheels and the sdist.
 3. Move each consumer to the release in a commit of its own: set `MESHKIT_GIT_TAG` in `cmake/FetchMeshKit.cmake` of the OpenSWMM GUI and of HydroCoupleSDK to `vX.Y.Z`. Their configure step refuses a fetched MeshKit whose declared version is not the pinned one, and their release builds (`-DMESHKIT_REQUIRE_PINNED=ON`) ignore local checkouts.
 
 A published tag is never moved or reused; a fix is a new patch release.
@@ -194,11 +194,12 @@ The following are breaking changes to the native API or file formats:
 
 | Branch                    | Purpose                                                                                     |
 |---------------------------|---------------------------------------------------------------------------------------------|
-| `main`                    | Integration branch. All feature and bug-fix branches target here; releases are tagged from it. |
-| `bugfix/<issue-id>-desc`  | Short-lived branches forked from `main` to address specific bug reports.                    |
-| `feature/<name>`          | Short-lived branches for additions, forked from `main`.                                     |
+| `main`                    | Release branch. Updated only from `dev` by the Technical Manager; releases are tagged from it. |
+| `dev`                     | Staging branch. All feature and bug-fix branches, and pull requests from contributors, target here. |
+| `bugfix/<issue-id>-desc`  | Short-lived branches forked from `dev` to address specific bug reports.                     |
+| `feature/<name>`          | Short-lived branches for additions, forked from `dev`.                                      |
 | `experimental/<name>`     | Sandboxed branches for exploratory or breaking work. See Section 15.                        |
-| `release/<version>`       | Release preparation branches (alpha → beta → rc), cut from `main` when a release needs stabilizing. |
+| `release/<version>`       | Release preparation branches (alpha → beta → rc), cut from `dev` when a release needs stabilizing. |
 
 ---
 
@@ -207,12 +208,12 @@ The following are breaking changes to the native API or file formats:
 For small, well-scoped bug fixes and minor improvements, follow this workflow:
 
 1. **Open or reference an issue.** Verify the problem is reproducible and link the relevant issue number in all subsequent commits and pull requests.
-2. **Fork the `main` branch.** Name your branch `bugfix/<issue-id>-short-description` (e.g., `bugfix/42-2dm-reader-overflow`).
+2. **Branch from `dev`.** Name your branch `bugfix/<issue-id>-short-description` (e.g., `bugfix/42-2dm-reader-overflow`).
 3. **Write a failing test first.** The test must demonstrate the defect before the fix is applied.
 4. **Implement the minimal fix.** Touch only the code necessary to resolve the issue. Do not refactor adjacent code.
 5. **Confirm the change is not a breaking change** under Section 8. If it is, it belongs in Section 15, not here.
 6. **Ensure the full test suite passes** — the Qt-free build, and the Qt build if you touched the Qt targets — on all three supported platforms, or document any failure and why it is acceptable in the pull request description.
-7. **Submit a pull request** against `main` following the process described in Section 11.
+7. **Submit a pull request** against `dev` following the process described in Section 11.
 
 ---
 
@@ -236,7 +237,7 @@ Self-approvals are not permitted. The PR author may not count toward the communi
 
 Before requesting review, confirm that your PR:
 
-- [ ] Targets `main` (or the `experimental/<name>` branch agreed in a Section 15 discussion)
+- [ ] Targets `dev` (or the `experimental/<name>` branch agreed in a Section 15 discussion)
 - [ ] CLA signed — first-time contributors must sign the [CLA](./CLA.md) before the PR can be merged
 - [ ] Includes a clear description of what was changed and why
 - [ ] References any related issues (e.g., `Closes #42`)
@@ -251,9 +252,10 @@ Before requesting review, confirm that your PR:
 
 ### Merge Policy
 
-- Merges into `main` are performed by the Technical Manager.
-- Squash merging is preferred for `bugfix` and `feature` branches to keep the `main` history clean.
-- Merge commits are used when integrating a `release` branch back into `main` to preserve the full history.
+- Merges into `dev` and `main` are performed by the Technical Manager.
+- Squash merging is preferred for `bugfix` and `feature` branches to keep the `dev` history clean.
+- `main` moves only by bringing in `dev` (a fast-forward where possible), so every commit on `main` has passed CI on `dev` first.
+- Merge commits are used when integrating a `release` branch back into `dev` to preserve the full history.
 
 ---
 
@@ -263,8 +265,8 @@ All pull requests are automatically tested via the project's CI pipeline (GitHub
 
 | Workflow file | Name | When | What it does |
 |---|---|---|---|
-| `ci.yml` | **CI** | Push and PR to `main` | Builds the Qt-free targets with tests and runs `ctest` on ubuntu-latest, macos-14, and windows-latest; builds the Qt targets with tests and runs `ctest` on ubuntu-latest (Qt 6.5) |
-| `codeql.yml` | **CodeQL** | Push and PR to `main`, weekly | Security analysis of the C++ (all targets, built) and Python sources |
+| `ci.yml` | **CI** | Push and PR to `main` and `dev` | Builds the Qt-free targets with tests and runs `ctest` on ubuntu-latest, macos-14, and windows-latest; builds the Qt targets with tests and runs `ctest` on ubuntu-latest (Qt 6.5) |
+| `codeql.yml` | **CodeQL** | Push and PR to `main` and `dev`, weekly | Security analysis of the C++ (all targets, built) and Python sources |
 | `scorecard.yml` | **Scorecard supply-chain security** | Push to `main`, weekly | OpenSSF Scorecard supply-chain checks |
 | `release_wheels.yml` | **Release Wheels** | `v*` tags, manual (manual runs build without publishing) | Checks that the tag matches the declared version, then cibuildwheel builds `hydrocouple.meshkit` for CPython 3.10–3.13 on Linux, macOS, and Windows, tests each wheel, builds an sdist, and publishes them to PyPI by trusted publishing |
 
@@ -455,4 +457,4 @@ Harassment, personal attacks, or exclusionary behavior of any kind will not be t
 
 ---
 
-*This document is maintained by the Technical Manager of MeshKit (currently [@cbuahin](https://github.com/cbuahin)). Last updated: November 2026.*
+*This document is maintained by the Technical Manager of MeshKit (currently [@cbuahin](https://github.com/cbuahin)). Last updated: December 2026.*

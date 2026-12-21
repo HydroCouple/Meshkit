@@ -5,10 +5,10 @@ permissions:
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     paths: ['src/**', 'include/**', 'python/**', 'tools/**', 'cmake/**', 'CMakeLists.txt', 'setup.py']
   pull_request:
-    branches: [main]
+    branches: [main, dev]
     paths: ['src/**', 'include/**', 'python/**', 'tools/**', 'cmake/**', 'CMakeLists.txt', 'setup.py']
   schedule: [{ cron: "0 6 * * 1" }]
   workflow_dispatch:
