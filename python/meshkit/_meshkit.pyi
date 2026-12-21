@@ -274,6 +274,57 @@ def prepare_sources(features: Sequence[Mapping[str, Any]],
         heights.
     """
 
+def make_swept_patch(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a fixed quad patch swept along a centreline, for a job's ``fixed_patches``.
+
+    Parameters
+    ----------
+    spec
+        ``centreline`` (rows ``[x, y]``), ``width``, ``across`` (cells across),
+        ``along`` (station spacing; 0 places stations at the centreline's
+        vertices), ``aspect`` (> 0 and at most 8 sets the station spacing to
+        ``aspect`` times the width over ``across``; ``along`` must then be 0) and
+        ``tag``.
+
+    Returns
+    -------
+    dict
+        ``ok`` (True), ``xy``, ``quads``, ``boundary``, ``tag`` and
+        ``fit_terrain``; or ``ok`` (False) and ``message``.
+
+    Raises
+    ------
+    ValueError
+        ``spec`` has an unknown key or a value of the wrong type.
+    """
+
+def make_bank_pair_patch(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a fixed quad patch between two bank polylines, for a job's ``fixed_patches``.
+
+    Parameters
+    ----------
+    spec
+        ``bank_a`` and ``bank_b`` (the two bank polylines, rows ``[x, y]``),
+        ``across``, ``along``, ``aspect``, ``maximum_turn_degrees`` (default 15),
+        ``bank_deviation`` (default a tenth of the local width) and ``tag``. With
+        ``along`` the stations are the banks' vertices paired by arc fraction,
+        subdivided to ``along``; with ``aspect`` they are midline stations, as
+        ``corridor_stations`` ``"midline"`` describes them.
+
+    Returns
+    -------
+    dict
+        As :func:`make_swept_patch`; with ``aspect`` also ``shaping``:
+        ``stations``, ``turn_limited``, ``deviation_limited``,
+        ``requested_along``, ``shortest_along``, ``mean_aspect`` and
+        ``largest_turn_degrees``.
+
+    Raises
+    ------
+    ValueError
+        ``spec`` has an unknown key or a value of the wrong type.
+    """
+
 def capabilities() -> dict[str, Any]:
     """Describe this build.
 

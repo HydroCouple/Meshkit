@@ -33,6 +33,13 @@ Source preparation
 
 .. autofunction:: meshkit.prepared_request
 
+Corridor patches
+----------------
+
+.. autofunction:: meshkit.make_swept_patch
+
+.. autofunction:: meshkit.make_bank_pair_patch
+
 Files
 -----
 
