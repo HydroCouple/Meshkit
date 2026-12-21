@@ -41,6 +41,13 @@ Added (zones and shape):
   shortened, the largest turn). Python gained `make_swept_patch`,
   `make_bank_pair_patch`, `fixed_patches` and `strip_widths`; the WebAssembly
   builders take the same fields and return `shaping`.
+- The Qt layer carries the same shape and terrain choices: `mesh::SweptPatch::aspect`,
+  `mesh::BankPairPatch::aspect`, `maximumTurnDegrees` and `bankDeviation` reach the native
+  builders; `mesh::PatchMesh::fitTerrain` (default true) lets `MeshGenerator::addPatch` take a
+  fixed patch that misses the terrain tolerance, counted in
+  `GenerationStats::terrainExemptCells`, where before generation failed; and
+  `GenerationOptions::conduitStripAspect` (1 to 5, default 2) sets the conduit-strip cell
+  shape, as `JobOptions::stripAspect` does for the job.
 - `JobReport::largestQuadAspect` and `largestQuadLengthRatio`
   (`largest_quad_aspect`, `largest_quad_length_ratio`): the largest quad
   length over width, and over the size bound at the cell.

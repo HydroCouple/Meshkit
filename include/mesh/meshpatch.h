@@ -57,6 +57,9 @@ struct SweptPatch {
     double width = 0.0;  ///< Full strip width in XY units; must be finite and > 0.
     int across = 0;      ///< Quads across the strip at every station; must be >= 1.
     double along = 0.0;  ///< Target station spacing in XY units; finite >= 0 (0 = vertices).
+    /// Cell shape, length over width: > 0 sets the station spacing to aspect × width / across
+    /// (then \c along must be 0); 0 (default) uses \c along. Finite, at most 8.
+    double aspect = 0.0;
     QString tag;         ///< Copied verbatim to PatchMesh::tag and to every quad's tag.
 };
 
@@ -73,6 +76,14 @@ struct BankPairPatch {
     QVector<QPointF> bankA, bankB;
     int across = 0;     ///< Quads between the banks at every station; must be >= 1.
     double along = 0.0; ///< Target station spacing in XY units; finite >= 0 (0 = union only).
+    /*! Cell shape, length over width; 0 (default) keeps the station rule above. > 0 (finite, at
+     *  most 8, \c along then 0) places stations on cross lines perpendicular to the corridor's
+     *  midline, with cells aspect × local width / across long, shortened where the midline turns
+     *  more than #maximumTurnDegrees over one cell or a bank chord would leave a bank vertex more
+     *  than #bankDeviation away (meshkit::plan::BankPairPatch::aspect). */
+    double aspect = 0.0;
+    double maximumTurnDegrees = 15.0; ///< Midline stations: largest turn over one cell, (0, 90].
+    double bankDeviation = 0.0; ///< Midline stations: largest bank-vertex offset; 0 = width / 10.
     QString tag;        ///< Copied to the generated patch and its quads.
 };
 
@@ -93,6 +104,11 @@ struct PatchMesh {
     /*! Interior lines emitted as MeshResult::boundaryEdges with their marker
      *  and tag, and bounding region tags like any constraint. */
     QVector<PatchLine> lines;
+    /*! For a patch given to MeshGenerator::addPatch: false exempts its cells from the terrain
+     *  tolerance (no terrain test in the patch gate; counted in
+     *  GenerationStats::terrainExemptCells), as meshkit::plan::PatchMesh::fitTerrain does for
+     *  the native job. The builders leave it true. */
+    bool fitTerrain = true;
 };
 
 /*! \brief Input checks. Empty string = valid. */

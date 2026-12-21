@@ -2121,6 +2121,9 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
 
     if (m_domains.isEmpty())
         return fail(QStringLiteral("MeshGenerator: domain is empty."));
+    if (!(m_opts.conduitStripAspect >= 1.0 && m_opts.conduitStripAspect <= 5.0))
+        return fail(QStringLiteral("MeshGenerator: conduitStripAspect must be from 1 to 5 (got %1).")
+                        .arg(m_opts.conduitStripAspect));
     if(m_opts.unifiedCellPlanning && !m_opts.verifiedSizing)
         return fail(QStringLiteral("Unified cell planning requires verified sizing."));
     if(!m_opts.unifiedCellPlanning)
@@ -2607,14 +2610,21 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
     for(int i=0;i<m_quadRegions.size();++i)
         if(m_quadRegions[i].mode==QuadRegionMode::TrianglesOnly)triangleMasks.append(&regionRings[i]);
     const RingIndex triangleMaskIndex(triangleMasks);
+    // A patch that does not fit the terrain (PatchMesh::fitTerrain false) skips the terrain test.
+    PatchLimits patchLimitsNoTerrain=patchLimits;
+    patchLimitsNoTerrain.terrainBound=nullptr;
+    patchLimitsNoTerrain.terrainTolerance=0;
+    patchLimitsNoTerrain.terrainToleranceForFootprint=nullptr;
     auto patchGate=[&](const PatchMesh &patch)->QString {
         if(!m_opts.unifiedCellPlanning && !m_refineHook.terrainToleranceForFootprint)return {};
         for(const auto &cell:patch.quads) {
             const QPointF center=(patch.xy[cell.v0]+patch.xy[cell.v1]+patch.xy[cell.v2]+patch.xy[cell.v3])*.25;
             if(triangleMaskIndex.anyContains(center))return QStringLiteral("Local triangles-only region takes priority.");
         }
-        return assessPlannedPatch(patch,patchLimits).reason;
+        return assessPlannedPatch(patch,patch.fitTerrain?patchLimits:patchLimitsNoTerrain).reason;
     };
+    for(const auto &patch:m_patches)
+        if(!patch.fitTerrain)m_stats.terrainExemptCells+=patch.quads.size();
     if(m_opts.unifiedCellPlanning || m_refineHook.terrainToleranceForFootprint) {
         for(int i=0;i<m_patches.size();++i) {
             const auto &patch=m_patches[i];const QString error=patchGate(patch);
@@ -2734,6 +2744,7 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
     // Conduit strips: the line runs along the middle row. Each end is left as
     // a plain constrained line one width long — two, four when a neighbor
     // leaves the junction at an acute angle — so strips never meet there.
+    const double aspect = m_opts.conduitStripAspect;
     for (int pi = 0; pi < polys.size(); ++pi) {
         if (!(polys[pi].stripWidth > 0.0) || polys[pi].dropped)
             continue;
@@ -2752,23 +2763,24 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
             const double requested = hClamped(mid.x(), mid.y());
             const double hMid = requested > 0 ? requested : std::max(hMin, w);
             // Stations no longer than the room beside the strip either. The
-            // spacing below never exceeds 2w / across <= w, so room beyond 2w
-            // changes nothing; searching out to the local size (up to the
-            // largest cell size, kilometers) made every strip scan the whole
-            // neighborhood.
+            // spacing below never exceeds aspect·w / across, so room beyond
+            // aspect·w changes nothing; searching out to the local size (up to
+            // the largest cell size, kilometers) made every strip scan the
+            // whole neighborhood.
             const double room =
-                clearanceOf(centre, std::min(hMid, 2.0 * w) + 0.5 * w, pi, nullptr, kNone, kNone) -
+                clearanceOf(centre, std::min(hMid, aspect * w) + 0.5 * w, pi, nullptr, kNone,
+                            kNone) -
                 0.5 * w;
             const double hLine =
                 std::max(std::min(minSizeOn(centre, false), std::max(room, hMin)), 1e-12);
             sp = SweptPatch();
             sp.centreline = centre;
             sp.width = w;
-            // Even rows (the line on the middle one), cells no more than twice
-            // as long as wide either way, stations at the line's size.
+            // Even rows (the line on the middle one), cells no more than
+            // conduitStripAspect times as long as wide, stations at the line's size.
             sp.across = std::max(2, 2 * int(std::lround(w / (2.0 * hMid))));
             sp.across = std::max(sp.across, 2 * int(std::ceil(w / (4.0 * hLine))));
-            sp.along = std::min(hLine, 2.0 * w / sp.across);
+            sp.along = std::min(hLine, aspect * w / sp.across);
             // Every station interval near the spacing: a vertex just short of
             // the cut would leave a sliver row of quads.
             sp.centreline = pslg::resampleMinLength(centre, 0.5 * sp.along, 0.05 * w);

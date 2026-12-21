@@ -219,6 +219,10 @@ struct GenerationOptions {
      *  spacing but disables generated quad regions and all strips. Explicit
      *  prebuilt quad patches conflict with this mode and cause a clear failure. */
     bool allowQuads = true;
+    /*! Conduit strip cell shape: stations are no farther apart than this times width / across
+     *  (and the line's size), so cells are at most this many times as long as wide. From 1 to 5,
+     *  as JobOptions::stripAspect; 2 (default) is the rule before 0.4.0. */
+    double conduitStripAspect = 2.0;
     bool preserveConstraintCoordinates = false; ///< Only exact junctions/crossings are joined.
     /*! Also cap every triangle's area by its footprint: RefineHook::footprintMaximumSize over
      *  its bounding box (required when targetAreaAt is set), else the sampled size and region
@@ -318,6 +322,8 @@ struct GenerationStats {
      *  @var shapeMoves
      *  Vertex moves kept by the final shape pass. */
     int coarsenRejectedSlope = 0, shapeMoves = 0;
+    /// Cells of patches added with PatchMesh::fitTerrain false (no terrain test).
+    int terrainExemptCells = 0;
     double coarsenSeconds = 0; ///< Wall-clock seconds spent in the coarsening stage.
     /** @var coarsenQueuePeak
      *  Largest number of entries the coarsening queue held. */

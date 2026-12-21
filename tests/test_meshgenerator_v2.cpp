@@ -186,6 +186,139 @@ private slots:
         }
     }
 
+    // Phase 6 (MESH_SIZE_ZONES plan, section 13): the Qt patch types carry the native cell
+    // shape. Cells come out about aspect times as long as wide, and the bank-pair midline
+    // options reach the native builder (its range check answers).
+    void corridorPatchesTakeCellShape()
+    {
+        const auto ratio = [](const mesh::PatchMesh &pm) {
+            double sum = 0;
+            for (const auto &q : pm.quads) {
+                const double a = QLineF(pm.xy[q.v0], pm.xy[q.v1]).length();
+                const double b = QLineF(pm.xy[q.v1], pm.xy[q.v2]).length();
+                sum += std::max(a, b) / std::min(a, b);
+            }
+            return sum / pm.quads.size();
+        };
+        mesh::SweptPatch swept;
+        swept.centreline = {{0, 0}, {100, 0}};
+        swept.width = 10;
+        swept.across = 2;
+        swept.aspect = 3;
+        QString err;
+        const auto sp = mesh::makeSweptPatch(swept, &err);
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+        QVERIFY2(std::abs(ratio(sp) - 100.0 / 7 / 5) < 1e-6, qPrintable(QString::number(ratio(sp))));
+        swept.along = 5;
+        mesh::makeSweptPatch(swept, &err);
+        QVERIFY(!err.isEmpty()); // along and aspect together are refused
+
+        mesh::BankPairPatch banks;
+        banks.bankA = {{0, 0}, {100, 0}};
+        banks.bankB = {{0, 10}, {100, 10}};
+        banks.across = 2;
+        banks.aspect = 3;
+        const auto bp = mesh::makeBankPairPatch(banks, &err);
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+        QVERIFY2(ratio(bp) > 2.5 && ratio(bp) < 3.5, qPrintable(QString::number(ratio(bp))));
+        banks.aspect = 0;
+        QVERIFY(ratio(mesh::makeBankPairPatch(banks, &err)) > 5); // union rule: one long row
+        banks.aspect = 3;
+        banks.maximumTurnDegrees = 0;
+        mesh::makeBankPairPatch(banks, &err);
+        QVERIFY(!err.isEmpty());
+        banks.maximumTurnDegrees = 15;
+        banks.bankDeviation = -1;
+        mesh::makeBankPairPatch(banks, &err);
+        QVERIFY(!err.isEmpty());
+    }
+
+    // A fixed patch whose cells miss the terrain tolerance fails generation unless it does not
+    // fit the terrain (PatchMesh::fitTerrain false): then the gate skips the terrain test and
+    // its cells are counted as exempt.
+    void fixedPatchCanBeExemptFromTerrain()
+    {
+        for (const bool fit : {true, false}) {
+            MeshGenerator g;
+            g.setDomain(rect(0, 0, 100, 100));
+            mesh::PatchMesh patch;
+            patch.xy = {{40, 40}, {50, 40}, {60, 40}, {40, 50}, {50, 50}, {60, 50}};
+            patch.quads.append({0, 1, 4, 3});
+            patch.quads.append({1, 2, 5, 4});
+            patch.boundarySegments = {{0, 1}, {1, 2}, {2, 5}, {5, 4}, {4, 3}, {3, 0}};
+            patch.tag = "channel";
+            patch.fitTerrain = fit;
+            g.addPatch(patch);
+            mesh::RefineHook hook;
+            hook.terrainElevationAt = [](double, double) { return 0.0; };
+            hook.terrainError = [](const QPointF *, const double *, QPointF *) { return 0.0; };
+            hook.terrainErrorBound = [](const QPointF *, const double *) { return 5.0; };
+            hook.terrainTolerance = 1;
+            hook.terrainToleranceForFootprint = [](const QRectF &) { return 1.0; };
+            g.setRefineHook(hook);
+            GenerationOptions options;
+            options.maxArea = .4330127018922193 * 400;
+            options.minAngleDeg = 20;
+            g.setOptions(options);
+            const auto result = g.generate();
+            if (fit) {
+                QVERIFY(!result.ok);
+                QVERIFY2(result.errorMsg.contains("terrain"), qPrintable(result.errorMsg));
+            } else {
+                QVERIFY2(result.ok, qPrintable(result.errorMsg));
+                QCOMPARE(result.quadCount(), 2);
+                QCOMPARE(g.stats().terrainExemptCells, 2);
+            }
+        }
+    }
+
+    // Conduit strip stations are at most conduitStripAspect times width / across apart: at 3
+    // the cells are about one and a half times as long as at the default 2.
+    void conduitStripAspectSetsCellShape()
+    {
+        QMap<double, double> meanRatio;
+        for (const double aspect : {2.0, 3.0}) {
+            MeshGenerator g;
+            g.setDomain(rect(0, 0, 200, 200));
+            ConstraintSegment conduit;
+            conduit.path = {{20, 100}, {180, 100}};
+            conduit.stripWidth = 10;
+            conduit.marker = 100;
+            conduit.tag = "conduit";
+            g.addConstraintSegment(conduit);
+            GenerationOptions options;
+            options.maxArea = .4330127018922193 * 900;
+            options.minCellSize = 2;
+            options.minAngleDeg = 20;
+            options.conduitStripAspect = aspect;
+            g.setOptions(options);
+            const auto result = g.generate();
+            QVERIFY2(result.ok, qPrintable(result.errorMsg));
+            QCOMPARE(g.stats().conduitStrips, 1);
+            double sum = 0;
+            int n = 0;
+            for (const auto &c : result.triangles) {
+                if (c.v3 < 0)
+                    continue;
+                const QPointF p0 = result.vertices[c.v0].xy, p1 = result.vertices[c.v1].xy,
+                              p2 = result.vertices[c.v2].xy;
+                const double a = QLineF(p0, p1).length(), b = QLineF(p1, p2).length();
+                sum += std::max(a, b) / std::min(a, b);
+                ++n;
+            }
+            QVERIFY(n > 0);
+            meanRatio[aspect] = sum / n;
+        }
+        QVERIFY2(meanRatio[2.0] > 1.6 && meanRatio[2.0] <= 2.05, qPrintable(QString::number(meanRatio[2.0])));
+        QVERIFY2(meanRatio[3.0] > 2.5 && meanRatio[3.0] <= 3.05, qPrintable(QString::number(meanRatio[3.0])));
+        MeshGenerator bad;
+        bad.setDomain(rect(0, 0, 10, 10));
+        GenerationOptions options;
+        options.conduitStripAspect = 0.5;
+        bad.setOptions(options);
+        QVERIFY(bad.generate().errorMsg.contains("conduitStripAspect"));
+    }
+
     void trianglesOnlyRejectsExplicitQuadPatch()
     {
         MeshGenerator g;

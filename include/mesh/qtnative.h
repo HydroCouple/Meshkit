@@ -384,6 +384,7 @@ inline n::SweptPatch native(const SweptPatch &v)
     out.width = native(v.width);
     out.across = native(v.across);
     out.along = native(v.along);
+    out.aspect = native(v.aspect);
     out.tag = native(v.tag);
     return out;
 }
@@ -395,6 +396,7 @@ inline SweptPatch qt(const n::SweptPatch &v)
     out.width = qt(v.width);
     out.across = qt(v.across);
     out.along = qt(v.along);
+    out.aspect = qt(v.aspect);
     out.tag = qt(v.tag);
     return out;
 }
@@ -406,6 +408,9 @@ inline n::BankPairPatch native(const BankPairPatch &v)
     out.bankB = native(v.bankB);
     out.across = native(v.across);
     out.along = native(v.along);
+    out.aspect = native(v.aspect);
+    out.maximumTurnDegrees = native(v.maximumTurnDegrees);
+    out.bankDeviation = native(v.bankDeviation);
     out.tag = native(v.tag);
     return out;
 }
@@ -417,6 +422,9 @@ inline BankPairPatch qt(const n::BankPairPatch &v)
     out.bankB = qt(v.bankB);
     out.across = qt(v.across);
     out.along = qt(v.along);
+    out.aspect = qt(v.aspect);
+    out.maximumTurnDegrees = qt(v.maximumTurnDegrees);
+    out.bankDeviation = qt(v.bankDeviation);
     out.tag = qt(v.tag);
     return out;
 }
@@ -453,6 +461,7 @@ inline n::PatchMesh native(const PatchMesh &v)
     out.boundarySegments = native(v.boundarySegments);
     out.tag = native(v.tag);
     out.lines = native(v.lines);
+    out.fitTerrain = v.fitTerrain;
     return out;
 }
 /**
@@ -471,6 +480,7 @@ inline PatchMesh qt(const n::PatchMesh &v)
     out.boundarySegments = qt(v.boundarySegments);
     out.tag = qt(v.tag);
     out.lines = qt(v.lines);
+    out.fitTerrain = v.fitTerrain;
     return out;
 }
 /** @brief Copy every field of a ConstraintSegment into a meshkit::plan::ConstraintSegment. */
