@@ -22,6 +22,12 @@ enum class CellPlan : std::uint8_t { Triangles, AutomaticMixed };
 enum class PatchRouting : std::uint8_t { Unified, Legacy };
 /// Station placement of bank-pair strips; see JobOptions::corridorStations.
 enum class CorridorStations { ArcFraction, Midline };
+/// @var CorridorStations::ArcFraction
+/// @brief The 0.3.3 rule (the default): the banks' vertices paired by arc fraction, subdivided
+///        to the requested spacing.
+/// @var CorridorStations::Midline
+/// @brief Cross lines perpendicular to the corridor midline, spaced by JobOptions::stripAspect
+///        and shortened where the midline bends or a bank chord would stray.
 /// @var PatchRouting::Unified
 /// @brief The desktop's "Unified patch planning" (the default): quad regions, fixed patches and
 ///        automatic blocks are planned jointly (plan::planQuadRegions()) after the conduit strips.
@@ -414,7 +420,12 @@ struct SlopeCheck {
     /// Largest angle in degrees between the triangle's normal and a covered sample's normal;
     /// exact unless certified.
     double largestDegrees = 0;
-    /// Covered samples, and of those the ones within the limit; zero when certified.
+    /**
+     * @var samples
+     * @brief Covered samples; zero when certified.
+     * @var within
+     * @brief Of the covered samples, the ones within the limit; zero when certified.
+     */
     std::uint64_t samples = 0, within = 0;
 };
 /**
@@ -588,10 +599,13 @@ struct JobReport : OperationReport {
      */
     std::uint64_t terrainConflicts = 0, terrainUnknown = 0, terrainExempt = 0;
     /**
-     * @brief Quads: the largest cell length over width (means of opposite sides), and the
-     * largest cell length over the size bound at the cell; both 0 without quads (or, for the
-     * ratio, without a bound). A quad's nominal size for the audit is its width, so a requested
-     * rectangle is not a size conflict; its length is reported here.
+     * @var largestQuadAspect
+     * @brief Quads: the largest cell length over width (means of opposite sides); 0 without
+     * quads. A quad's nominal size for the audit is its width, so a requested rectangle is not
+     * a size conflict; its length is reported here.
+     * @var largestQuadLengthRatio
+     * @brief Quads: the largest cell length over the size bound at the cell; 0 without quads or
+     * without a bound.
      */
     double largestQuadAspect = 0, largestQuadLengthRatio = 0;
     /**
@@ -637,7 +651,7 @@ struct JobReport : OperationReport {
         std::uint64_t cells = 0; ///< Cells that meet the zone.
         std::uint64_t over = 0;  ///< Of those, cells whose nominal size exceeds maximumSize.
     };
-    std::vector<ZoneAudit> zones;
+    std::vector<ZoneAudit> zones; ///< One ZoneAudit per JobRequest::sizeZones, in order.
     /**
      * @brief Advisory notes on the input that did not stop the job, in English; empty when
      * there is none. Today: coordinates that look like longitude and latitude in degrees.

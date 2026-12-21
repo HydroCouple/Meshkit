@@ -9,17 +9,25 @@
 #include <vector>
 namespace meshkit
 {
-// Gradient ranges of the nodes for slope(): level k holds blocks of (8 << k) nodes a side, each
-// with the smallest and largest x and y gradient of its nodes (rounded outward to float) and
-// whether any of them has no gradient. Built once, on the first slope() call.
+/**
+ * @brief Gradient ranges of the nodes for slope(): level k holds blocks of (8 << k) nodes a
+ * side, each with the smallest and largest x and y gradient of its nodes (rounded outward to
+ * float) and whether any of them has no gradient. Built once, on the first slope() call.
+ */
 struct RasterSurface::SlopeIndex {
+    /// One level of blocks, stored row by row.
     struct Level {
-        std::uint32_t shift = 3, columns = 0, rows = 0;
-        std::vector<float> gxLow, gxHigh, gyLow, gyHigh;
-        std::vector<std::uint8_t> unknown;
+        std::uint32_t shift = 3;            ///< Block side is 1 << shift nodes.
+        std::uint32_t columns = 0;          ///< Blocks across.
+        std::uint32_t rows = 0;             ///< Blocks down.
+        std::vector<float> gxLow;           ///< Smallest x gradient per block, rounded down.
+        std::vector<float> gxHigh;          ///< Largest x gradient per block, rounded up.
+        std::vector<float> gyLow;           ///< Smallest y gradient per block, rounded down.
+        std::vector<float> gyHigh;          ///< Largest y gradient per block, rounded up.
+        std::vector<std::uint8_t> unknown;  ///< 1 where a node of the block has no gradient.
     };
-    std::once_flag built;
-    std::vector<Level> levels;
+    std::once_flag built;      ///< Guards the one-time build.
+    std::vector<Level> levels; ///< Finest level first.
 };
 namespace
 {
