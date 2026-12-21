@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.1 — 2026-12-21
+
+Documentation, process and one reporting fix; meshes and the native API are
+unchanged from 0.4.0.
+
+- Python `capabilities()["version"]` reports the build's version; it had
+  said `"0.2.0"` since 0.2.0.
+- The Python type stub `meshkit/_meshkit.pyi` declares `make_swept_patch` and
+  `make_bank_pair_patch`, so the Python manual builds again, and its API page
+  lists them under Corridor patches.
+- The C++ manual builds again: `JobRequest` has its description back (it had
+  been attached to `SizeZone`), and the members 0.4.0 added without doc
+  comments have them (`CorridorStations` values, `SlopeCheck::within`,
+  `JobReport::largestQuadLengthRatio` and `JobReport::zones`).
+- `dev` is the staging branch: fix and feature branches, and pull requests
+  from contributors, target `dev`; `main` moves only by bringing in `dev`, and
+  releases are tagged on `main`. CI, CodeQL and Documentation also run on
+  `dev` (CONTRIBUTING.md).
+
 ## 0.4.0 — 2026-12-21
 
 Size zones, exact region caps, corridor cell shape, slope match in coarsening

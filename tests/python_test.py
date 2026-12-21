@@ -17,6 +17,9 @@ def request():
                 quad_regions=[dict(ring=[[4,4],[16,4],[16,16],[4,16]],cells="required_quads",spacing=3.)])
 
 class MeshKitTests(unittest.TestCase):
+    def test_capabilities_report_the_package_version(self):
+        self.assertEqual(meshkit.capabilities()["version"], meshkit.__version__)
+
     def test_mixed_buffers_and_ownership(self):
         events=[]
         result=meshkit.run(request(),progress=events.append)

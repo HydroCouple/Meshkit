@@ -2,6 +2,8 @@ find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter Development.Module)
 Python3_add_library(meshkit_python MODULE WITH_SOABI src/native/python.cpp)
 set_target_properties(meshkit_python PROPERTIES OUTPUT_NAME _meshkit AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_link_libraries(meshkit_python PRIVATE meshkit::io)
+# capabilities() reports the version the build declares (project(MeshKit VERSION ...)).
+target_compile_definitions(meshkit_python PRIVATE MESHKIT_VERSION="${PROJECT_VERSION}")
 set(MESHKIT_PYTHON_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/python/meshkit" CACHE PATH "Python module output directory")
 set_target_properties(meshkit_python PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${MESHKIT_PYTHON_OUTPUT}" LIBRARY_OUTPUT_DIRECTORY_RELEASE "${MESHKIT_PYTHON_OUTPUT}" RUNTIME_OUTPUT_DIRECTORY "${MESHKIT_PYTHON_OUTPUT}" RUNTIME_OUTPUT_DIRECTORY_RELEASE "${MESHKIT_PYTHON_OUTPUT}")
 file(MAKE_DIRECTORY "${MESHKIT_PYTHON_OUTPUT}")

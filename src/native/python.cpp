@@ -1560,11 +1560,14 @@ PyObject *prepare(PyObject *, PyObject *args, PyObject *kw)
         return nullptr;
     }
 }
+#ifndef MESHKIT_VERSION
+#error "MESHKIT_VERSION is defined by cmake/PythonTargets.cmake"
+#endif
 PyObject *capabilities(PyObject *, PyObject *)
 {
     return Py_BuildValue("{s:O,s:O,s:O,s:O,s:s,s:s}", "qt_free", Py_True, "triangles", Py_True,
                          "automatic_mixed", Py_True, "native_raster", Py_True, "license",
-                         "Apache-2.0", "version", "0.2.0");
+                         "Apache-2.0", "version", MESHKIT_VERSION);
 }
 PyMethodDef methods[] = {
     {"start", reinterpret_cast<PyCFunction>(start), METH_VARARGS | METH_KEYWORDS, nullptr},
