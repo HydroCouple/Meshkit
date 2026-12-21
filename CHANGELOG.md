@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 — 2026-12-20
+## 0.4.0 — 2026-12-21
 
 Size zones, exact region caps, corridor cell shape, slope match in coarsening
 and a final shape pass, with fixes for the four problems a downstream
