@@ -329,7 +329,9 @@ JobOptions options(PyObject *d)
              "strip_aspect",
              "corridor_stations",
              "patch_routing",
-             "quads_between_breaklines"});
+             "quads_between_breaklines",
+             "slope_match_degrees",
+             "shape_passes"});
     JobOptions o;
     if (auto v = field(d, "cells")) {
         auto type = string(v);
@@ -360,6 +362,8 @@ JobOptions options(PyObject *d)
     INT(d, "maximum_patch_cells", o.maximumPatchCells);
     INT(d, "maximum_automatic_blocks", o.maximumAutomaticBlocks);
     REAL(d, "lattice_spacing", o.latticeSpacing);
+    REAL(d, "slope_match_degrees", o.slopeMatchDegrees);
+    INT(d, "shape_passes", o.shapePasses);
     REAL(d, "strip_size_scale", o.stripSizeScale);
     REAL(d, "strip_aspect", o.stripAspect);
     BOOL(d, "quads_between_breaklines", o.quadsBetweenBreaklines);
@@ -793,6 +797,15 @@ PyObject *report(const JobReport &r)
     put(d.p, "largest_terrain_ratio", PyFloat_FromDouble(r.largestTerrainRatio));
     put(d.p, "largest_quad_aspect", PyFloat_FromDouble(r.largestQuadAspect));
     put(d.p, "largest_quad_length_ratio", PyFloat_FromDouble(r.largestQuadLengthRatio));
+    put(d.p, "near_equilateral_share", PyFloat_FromDouble(r.nearEquilateralShare));
+    put(d.p, "median_smallest_angle", PyFloat_FromDouble(r.medianSmallestAngle));
+    put(d.p, "near_rectangular_share", PyFloat_FromDouble(r.nearRectangularShare));
+    put(d.p, "largest_corner_deviation", PyFloat_FromDouble(r.largestCornerDeviation));
+    put(d.p, "slope_rejected", PyLong_FromUnsignedLongLong(r.slopeRejected));
+    put(d.p, "slope_unknown", PyLong_FromUnsignedLongLong(r.slopeUnknown));
+    put(d.p, "shape_moves", PyLong_FromUnsignedLongLong(r.shapeMoves));
+    put(d.p, "largest_slope_deviation", PyFloat_FromDouble(r.largestSlopeDeviation));
+    put(d.p, "slope_within_share", PyFloat_FromDouble(r.slopeWithinShare));
     Ref zones(PyList_New(0));
     for (const auto &z : r.zones) {
         Ref row(Py_BuildValue("{s:s,s:d,s:d,s:K,s:K}", "tag", z.tag.c_str(), "maximum_size",
@@ -838,6 +851,8 @@ PyObject *report(const JobReport &r)
     put(resolved.p, "sizing_repair_passes", PyLong_FromLong(o.sizingRepairPasses));
     put(resolved.p, "repair_insertions", PyLong_FromUnsignedLong(o.repairInsertions));
     put(resolved.p, "coarsening_reference_size", PyFloat_FromDouble(o.coarseningReferenceSize));
+    put(resolved.p, "slope_match_degrees", PyFloat_FromDouble(o.slopeMatchDegrees));
+    put(resolved.p, "shape_passes", PyLong_FromLong(o.shapePasses));
     put(resolved.p, "coarsening_order",
         PyUnicode_FromString(o.coarseningOrder == CoarseningOrder::ResolutionAware
                                  ? "resolution_aware"

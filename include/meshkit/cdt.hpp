@@ -366,6 +366,39 @@ public:
          * refinement witness. Return NaN for unknown coverage. Required for
          * coarsening with terrain; absent means skip coarsening safely. */
         std::function<double(const Point *, const double *)> terrainErrorBound;
+        /**
+         * @brief Slope match angle in degrees for coarsening and the shape pass; <= 0 (default)
+         * is off. With a positive value and terrain active, a removal (or a shape move) is kept
+         * only if terrainSlope() of every new triangle is at most this; a NaN answer rejects. On
+         * without terrainSlope or without terrain, coarsening and the shape pass are skipped
+         * (QualityReport::coarsenSkippedSlope, shapeSkipped).
+         */
+        double slopeMatchDegrees = 0;
+        /**
+         * @brief Largest angle in degrees between a triangle's normal (three XY corners, their
+         * cached heights) and the reference surface normal at the reference samples it covers;
+         * NaN for unknown coverage. For a triangle within slopeMatchDegrees it may return any
+         * value up to that limit (a certified bound), so the caller captures the limit and the
+         * vertical-to-XY scale.
+         */
+        std::function<double(const Point *, const double *)> terrainSlope;
+        /**
+         * @brief Passes of the final shape pass, clamped to [0, 10]; 0 (default) is off. After
+         * terrain insertion, coarsening and sizing repair, every free vertex (inserted by
+         * refinement, active, on no constrained edge or the hull, not protected) moves toward
+         * the mean of the apexes that would make each triangle around it equilateral, trying the
+         * full step, then a half and a quarter. A move is kept only if every triangle around
+         * stays counterclockwise, the smallest angle around does not fall, their mean shape
+         * 4 sqrt(3) area / (sum of squared sides) rises, no edge becomes shorter than
+         * min(its length, minEdge), and each meets hAt and maximumAreaForTriangle and, with
+         * terrain, a certified terrainErrorBound within tolerance (the vertex's height sampled
+         * again at the new place) and slope match (a triangle already beyond the angle, as
+         * refinement may leave one, must not get worse). No edge is flipped. With coarsening on and
+         * LegacyFlatness order, removals that tie on flatness go first where the triangles left
+         * behind have the larger smallest angle. With terrain but no terrainErrorBound the pass
+         * is skipped (QualityReport::shapeSkipped).
+         */
+        int shapePasses = 0;
         /** @brief True (default) with minAngleDeg > 0: queue triangles in 32 buckets of
          *  sin(smallest angle) / sin(minAngleDeg) and refine the worst-shaped first. False:
          *  one first-in, first-out queue. */
@@ -471,6 +504,23 @@ public:
         int coarsenHeightRejects = 0, coarsenBoundAccepts = 0, coarsenExactQueries = 0;
         /// Terrain is active but terrainErrorBound is absent, so coarsening was skipped.
         bool coarsenSkippedTerrain = false;
+        /// Removals refused by slope match (QualityOptions::slopeMatchDegrees).
+        int coarsenRejectedSlope = 0;
+        /// Slope match was on without terrainSlope or terrain, so coarsening was skipped.
+        bool coarsenSkippedSlope = false;
+        /**
+         * @var shapeMoves
+         * @brief Vertex moves kept by the final shape pass.
+         * @var shapeRejectedTerrain
+         * @brief Shape steps that met the geometric tests and slope match but not the terrain
+         * tolerance (or whose new place has no height).
+         * @var shapeRejectedSlope
+         * @brief Shape steps that met the geometric tests but not slope match.
+         */
+        int shapeMoves = 0, shapeRejectedTerrain = 0, shapeRejectedSlope = 0;
+        /// The shape pass was requested but skipped (terrain without terrainErrorBound, or slope
+        /// match without terrainSlope or terrain).
+        bool shapeSkipped = false;
         double coarsenSeconds = 0; ///< Wall-clock seconds spent in the coarsening stage.
         /**
          * @var coarsenQueuePeak

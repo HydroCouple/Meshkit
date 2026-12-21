@@ -1912,6 +1912,11 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         requireFinite(o.stripSizeScale, "strip size scale", false);
         if (!std::isfinite(o.stripAspect) || o.stripAspect < 1 || o.stripAspect > 5)
             fail("option", "Strip aspect must be between 1 and 5.");
+        if (!std::isfinite(o.slopeMatchDegrees) || o.slopeMatchDegrees < 0 ||
+            o.slopeMatchDegrees > 45)
+            fail("option", "Slope match must be between 0 and 45 degrees.");
+        if (o.shapePasses < 0 || o.shapePasses > 10)
+            fail("option", "Shape passes must be between 0 and 10.");
         requireFinite(o.minimumTerrainLineLength, "minimum terrain line length");
         if (!std::isfinite(o.flatElevation) || o.minimumAngleDegrees > 34 ||
             (o.adjacentRatio > 0 && o.adjacentRatio < 1) || o.coarsenPasses < 0 ||
@@ -1962,6 +1967,9 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             fail(
                 "terrain_provider",
                 "Terrain certification requires elevation, witness, bound and positive reference tolerance.");
+        if (o.slopeMatchDegrees > 0 && (!terrain || !providers.terrainSlope))
+            fail("terrain_provider", "Slope match needs a positive terrain tolerance and a slope "
+                                     "provider (a terrain raster).");
         report.providerIdentity = providers.identity;
         work.memory(request.points.size() * 256ull);
         if (!limits.maxCells)
@@ -2581,7 +2589,17 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
             quality.terrainErrorBound = providers.terrainBound;
             quality.terrainWorstFirst = true;
             quality.terrainFinalCheck = false;
+            if (o.slopeMatchDegrees > 0) {
+                quality.slopeMatchDegrees = o.slopeMatchDegrees;
+                quality.terrainSlope = [&](const Point2 *xy, const double *z) {
+                    const auto check =
+                        providers.terrainSlope(xy, z, normalScale, o.slopeMatchDegrees, false);
+                    return check.known ? check.largestDegrees
+                                       : std::numeric_limits<double>::quiet_NaN();
+                };
+            }
         }
+        quality.shapePasses = o.shapePasses;
         quality.onProgress = [&](const GenerationProgress &state) {
             work.check();
             report.counts.workingVertices = state.workingVertices;
@@ -2696,6 +2714,8 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         const auto stats = cdt.liveTriangleCount() ? cdt.refineQuality(quality)
                                                    : ConstrainedDelaunay::QualityReport{};
         report.inserted = stats.inserted;
+        report.slopeRejected = std::uint64_t(stats.coarsenRejectedSlope);
+        report.shapeMoves = std::uint64_t(stats.shapeMoves);
         report.removed = stats.coarsenRemoved;
         report.removalAttempts = stats.coarsenAttempts;
         report.queuePeak = stats.coarsenQueuePeak;
@@ -2931,6 +2951,11 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
         std::vector<Face> records;
         records.reserve(mesh.cells.size() * 3 + planned.cells);
         std::vector<double> sizes(mesh.cells.size());
+        // Shape measures (plan S6) and, with slope match on, the slope over delivered triangles.
+        std::vector<float> smallestAngles;
+        std::uint64_t nearEquilateral = 0, quadCount = 0, nearRectangular = 0, slopeSamples = 0,
+                      slopeWithin = 0;
+        constexpr double kDegrees = 180 / 3.14159265358979323846;
         auto example = [&](const char *code, Index cell, double measured, double allowed) {
             if (report.examples.size() < 64)
                 report.examples.push_back({code, cell, measured, allowed});
@@ -3010,6 +3035,40 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                     example("edge", i, length, o.minimumEdge);
                 }
             }
+            {
+                double smallest = 180, largest = 0, corner = 0;
+                for (int k = 0; k < cell.count; ++k) {
+                    const auto u = p[(k + cell.count - 1) % cell.count] - p[k],
+                               w = p[(k + 1) % cell.count] - p[k];
+                    const double angle =
+                        std::atan2(std::abs(u.x() * w.y() - u.y() * w.x()),
+                                   u.x() * w.x() + u.y() * w.y()) * kDegrees;
+                    smallest = std::min(smallest, angle);
+                    largest = std::max(largest, angle);
+                    corner = std::max(corner, std::abs(angle - 90));
+                }
+                if (cell.count == 3) {
+                    smallestAngles.push_back(float(smallest));
+                    nearEquilateral += smallest >= 45 && largest <= 75;
+                } else {
+                    ++quadCount;
+                    nearRectangular += corner <= 10;
+                    report.largestCornerDeviation = std::max(report.largestCornerDeviation, corner);
+                }
+            }
+            if (o.slopeMatchDegrees > 0 && cell.count == 3 &&
+                (terrainExempt.empty() || !terrainExempt[i])) {
+                const auto check =
+                    providers.terrainSlope(p, z, normalScale, o.slopeMatchDegrees, true);
+                if (!check.known)
+                    ++report.slopeUnknown;
+                else {
+                    report.largestSlopeDeviation =
+                        std::max(report.largestSlopeDeviation, check.largestDegrees);
+                    slopeSamples += check.samples;
+                    slopeWithin += check.within;
+                }
+            }
             if (terrain && !terrainExempt.empty() && terrainExempt[i])
                 ++report.terrainExempt;
             else if (terrain) {
@@ -3034,6 +3093,16 @@ static JobResult runAttempt(const JobRequest &request, const Providers &supplied
                 }
             }
         }
+        if (!smallestAngles.empty()) {
+            report.nearEquilateralShare = double(nearEquilateral) / smallestAngles.size();
+            auto middle = smallestAngles.begin() + smallestAngles.size() / 2;
+            std::nth_element(smallestAngles.begin(), middle, smallestAngles.end());
+            report.medianSmallestAngle = *middle;
+        }
+        if (quadCount)
+            report.nearRectangularShare = double(nearRectangular) / quadCount;
+        if (slopeSamples)
+            report.slopeWithinShare = double(slopeWithin) / slopeSamples;
         std::sort(records.begin(), records.end(), [&](const Face &a, const Face &b) {
             work.tick();
             return a.key != b.key ? a.key < b.key : a.cell < b.cell;

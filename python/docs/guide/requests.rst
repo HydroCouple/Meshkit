@@ -181,6 +181,25 @@ Options
      - ``0``
      - Passes that remove generated vertices where sizing allows (and, with a
        raster, where the terrain bound is certified), 0–10.
+   * - ``slope_match_degrees``
+     - ``0``
+     - Slope match for coarsening, 0–45 degrees (0 off). A generated vertex is
+       removed only if every new triangle's normal lies within this angle of
+       the raster's normal at every node the triangle covers, on top of the
+       size, angle and terrain-tolerance tests; a node whose normal is unknown
+       refuses the removal. The tolerance bounds how far the surface is off
+       vertically, slope match how far its direction is off. Needs
+       ``terrain_tolerance`` and a raster. Refinement does not look at slope,
+       so it keeps only what refinement placed.
+   * - ``shape_passes``
+     - ``0``
+     - Final shape pass, 0–10 passes (0 off). After terrain refinement,
+       coarsening and sizing repair, each generated vertex not on a constraint
+       moves toward the place that makes its triangles most nearly
+       equilateral. Its height is read again there, and the move is kept only
+       if the smallest angle around it does not fall and every triangle still
+       meets the size bounds, the terrain tolerance and slope match. With
+       coarsening it also prefers removals that leave better angles.
    * - ``coarsening_order``
      - ``"legacy_flatness"``
      - Order of coarsening candidates: ``"legacy_flatness"`` or

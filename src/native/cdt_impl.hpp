@@ -2148,6 +2148,20 @@ auto BasicConstrainedDelaunay<Storage>::refineQuality(const QualityOptions &opt)
         }
         m_triangleChanged = enqueue;
     }
+    // Slope match (QualityOptions::slopeMatchDegrees) gates coarsening and the shape pass; it
+    // needs terrain heights and the slope callback.
+    const bool slopeMatch = opt.slopeMatchDegrees > 0;
+    const bool slopeReady = slopeMatch && terrain && opt.terrainSlope;
+    // Sine of a triangle's smallest angle (the one opposite its shortest side), for ordering
+    // ties in coarsening and for the shape pass.
+    auto sinSmallest = [](const Point &a, const Point &b, const Point &c) {
+        const double l[3] = {dist2(b, c), dist2(c, a), dist2(a, b)};
+        const double cross =
+            std::abs((b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x()));
+        const int s = (l[0] <= l[1] && l[0] <= l[2]) ? 0 : (l[1] <= l[2] ? 1 : 2);
+        const double d = std::sqrt(l[(s + 1) % 3] * l[(s + 2) % 3]);
+        return d > 0 ? cross / d : 0.;
+    };
     // Coarsening cannot use refinement witnesses as upper bounds. Only the
     // explicit coverage-aware callback (and bounds derived from it) certifies
     // replacement triangles. Removed slots and vertex ids remain stable.
@@ -2158,7 +2172,8 @@ auto BasicConstrainedDelaunay<Storage>::refineQuality(const QualityOptions &opt)
         detail::Timer clock;
         clock.start();
         rep.coarsenSkippedTerrain = terrain && !opt.terrainErrorBound;
-        if (!rep.coarsenSkippedTerrain) {
+        rep.coarsenSkippedSlope = slopeMatch && !slopeReady;
+        if (!rep.coarsenSkippedTerrain && !rep.coarsenSkippedSlope) {
             const double unknown = std::numeric_limits<double>::quiet_NaN();
             Vector<double> bounds(terrain ? m_tris.size() : 0, unknown);
             Vector<unsigned char> attempts(m_pts.size(), 0);
@@ -2211,15 +2226,20 @@ auto BasicConstrainedDelaunay<Storage>::refineQuality(const QualityOptions &opt)
                     heights[v] = opt.terrainElevationAt(m_pts[v].x(), m_pts[v].y());
                 }
             }
+            // shape: with the shape pass on, the sine of the smallest angle the removal would
+            // leave (-1 when it cannot be prepared); it orders ties on flatness. 0 otherwise.
             struct Candidate {
                 float score;
                 int v;
                 unsigned version, tile;
+                float shape = 0;
             };
             auto less = [](const Candidate &a, const Candidate &b) {
                 if (a.tile != b.tile)
                     return a.tile > b.tile;
-                return a.score != b.score ? a.score < b.score : a.v > b.v;
+                if (a.score != b.score)
+                    return a.score < b.score;
+                return a.shape != b.shape ? a.shape < b.shape : a.v > b.v;
             };
             std::priority_queue<Candidate, std::vector<Candidate>, decltype(less)> heap(less);
             auto height = [&](int v) {
@@ -2275,7 +2295,19 @@ auto BasicConstrainedDelaunay<Storage>::refineQuality(const QualityOptions &opt)
                     trianglesAround(v, &star);
                 const double flatness = score(v, star);
                 if (!resolutionOrder) {
-                    heap.push({float(flatness), v, ++versions[v], unsigned(key(v, 31))});
+                    float shape = 0;
+                    if (opt.shapePasses > 0) {
+                        Removal trial;
+                        shape = -1;
+                        if (prepareRemoval(v, &trial)) {
+                            double worst = 1;
+                            for (const auto &T : trial.replacement)
+                                worst = std::min(worst, sinSmallest(m_pts[T.v[0]], m_pts[T.v[1]],
+                                                                    m_pts[T.v[2]]));
+                            shape = float(worst);
+                        }
+                    }
+                    heap.push({float(flatness), v, ++versions[v], unsigned(key(v, 31)), shape});
                     rep.coarsenQueuePeak =
                         std::max<std::uint64_t>(rep.coarsenQueuePeak, heap.size());
                     return;
@@ -2475,6 +2507,26 @@ auto BasicConstrainedDelaunay<Storage>::refineQuality(const QualityOptions &opt)
                         continue;
                     }
                 }
+                if (slopeMatch) {
+                    // Slope match: every replacement triangle's normal within the angle of the
+                    // reference normal at every sample it covers; unknown rejects.
+                    for (const auto &T : r.replacement) {
+                        Point xy[3];
+                        double z[3];
+                        for (int k = 0; k < 3; ++k) {
+                            xy[k] = m_pts[T.v[k]];
+                            z[k] = height(T.v[k]);
+                        }
+                        if (!(opt.terrainSlope(xy, z) <= opt.slopeMatchDegrees)) {
+                            accepted = false;
+                            break;
+                        }
+                    }
+                    if (!accepted) {
+                        ++rep.coarsenRejectedSlope;
+                        continue;
+                    }
+                }
                 commitRemoval(v, r);
                 ++rep.coarsenRemoved;
                 for (int i = 0; i < r.star.size(); ++i) {
@@ -2529,6 +2581,240 @@ auto BasicConstrainedDelaunay<Storage>::refineQuality(const QualityOptions &opt)
         }
         rep.sizingRepairInserted = rep.inserted - repairBegin;
         m_triangleChanged = {};
+    }
+    // Final shape pass (QualityOptions::shapePasses). It runs after terrain insertion, coarsening
+    // and sizing repair, which disturb shape most, and samples a moved vertex's height again, so
+    // unlike smoothing it may run with terrain: a move is kept only where the terrain tolerance
+    // (certified) and slope match still hold. Topology is unchanged (no flips), so only the
+    // moved vertex's star needs checking.
+    if (opt.shapePasses > 0 && !stop && !rep.cancelled) {
+        rep.shapeSkipped = (terrain && !opt.terrainErrorBound) || (slopeMatch && !slopeReady);
+        if (!rep.shapeSkipped) {
+            progressStage = GenerationProgress::Stage::Smoothing;
+            publishProgress();
+            m_triangleChanged = {};
+            auto heightOf = [&](int v) {
+                while (heights.size() < m_pts.size())
+                    heights.append(std::numeric_limits<double>::infinity());
+                if (std::isinf(heights[v]))
+                    heights[v] = opt.terrainElevationAt(m_pts[v].x(), m_pts[v].y());
+                return heights[v];
+            };
+            // 4 sqrt(3) area / (sum of squared sides): 1 for an equilateral triangle.
+            auto shapeOf = [](const Point &a, const Point &b, const Point &c) {
+                const double cross =
+                    (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x());
+                const double sum = dist2(a, b) + dist2(b, c) + dist2(c, a);
+                return sum > 0 ? 3.4641016151377544 * cross / sum : 0.;
+            };
+            const double floorArea = kEquilateralArea * opt.terrainMinSpacing * opt.terrainMinSpacing;
+            const bool ratioRule = opt.maximumAdjacentRatio >= 1;
+            const int firstFree = m_superBase + 3;
+            const int passes = std::clamp(opt.shapePasses, 0, 10);
+            Vector<int> star;
+            Vector<double> areaBefore, ratioBefore, outerBefore, slopeBefore;
+            std::uint64_t visited = 0;
+            for (int pass = 0; pass < passes && !rep.cancelled; ++pass) {
+                for (int v = firstFree; v < m_pts.size(); ++v) {
+                    if ((++visited & 4095) == 0 && opt.cancelled && opt.cancelled()) {
+                        rep.cancelled = true;
+                        break;
+                    }
+                    if (!isVertexActive(v) || m_vertexSeg.contains(v) ||
+                        opt.protectedVertices.contains(v) ||
+                        (opt.protectedLocation && opt.protectedLocation(m_pts[v])))
+                        continue;
+                    star.clear();
+                    trianglesAround(v, &star);
+                    if (star.size() < 3)
+                        continue;
+                    const Point old = m_pts[v];
+                    bool fixed = false;
+                    double sx = 0, sy = 0, before = 1e300, shapeBefore = 0, lengths = 0;
+                    areaBefore.clear();
+                    ratioBefore.clear();
+                    outerBefore.clear();
+                    // Size of a live, non-super triangle (equal-area equilateral side); 0 otherwise.
+                    auto sizeOf = [&](int t) {
+                        if (t < 0 || !m_tris[t].alive || isSuperVertex(m_tris[t].v[0]) ||
+                            isSuperVertex(m_tris[t].v[1]) || isSuperVertex(m_tris[t].v[2]))
+                            return 0.;
+                        const auto &T = m_tris[t];
+                        return std::sqrt(std::max(0., .5 * orientPts(m_pts[T.v[0]], m_pts[T.v[1]],
+                                                                       m_pts[T.v[2]])) /
+                                         kEquilateralArea);
+                    };
+                    // Largest size ratio across each side of a star triangle that leaves the
+                    // star (the side opposite v, with fixedNeighbourSize for a patch beyond).
+                    auto outerRatio = [&](int t) {
+                        const auto &T = m_tris[t];
+                        const int i = edgeIndex(t, v);
+                        const double own = sizeOf(t);
+                        double other = sizeOf(T.adj[i]);
+                        if (!(other > 0) && opt.fixedNeighbourSize)
+                            other = opt.fixedNeighbourSize(T.v[(i + 1) % 3], T.v[(i + 2) % 3]);
+                        return own > 0 && other > 0 ? std::max(own, other) / std::min(own, other)
+                                                    : 0.;
+                    };
+                    for (int t : std::as_const(star)) {
+                        const auto &T = m_tris[t];
+                        const int i = edgeIndex(t, v);
+                        if (!T.alive || i < 0 || isSuperVertex(T.v[0]) || isSuperVertex(T.v[1]) ||
+                            isSuperVertex(T.v[2]) || T.constrained[(i + 1) % 3] ||
+                            T.constrained[(i + 2) % 3] || T.adj[(i + 1) % 3] < 0 ||
+                            T.adj[(i + 2) % 3] < 0) {
+                            fixed = true;
+                            break;
+                        }
+                        const Point &a = m_pts[T.v[(i + 1) % 3]], &b = m_pts[T.v[(i + 2) % 3]];
+                        // The apex that makes (apex, a, b) equilateral, on v's side of a -> b.
+                        const double ex = b.x() - a.x(), ey = b.y() - a.y();
+                        sx += .5 * (a.x() + b.x()) - .8660254037844386 * ey;
+                        sy += .5 * (a.y() + b.y()) + .8660254037844386 * ex;
+                        before = std::min(before, sinSmallest(old, a, b));
+                        shapeBefore += shapeOf(old, a, b);
+                        lengths += std::sqrt(dist2(old, a));
+                        areaBefore.append(.5 * orientPts(old, a, b));
+                        if (ratioRule)
+                            outerBefore.append(outerRatio(t));
+                    }
+                    if (fixed)
+                        continue;
+                    const Point target(sx / star.size(), sy / star.size());
+                    if (dist2(target, old) < 1e-4 * (lengths / star.size()) * (lengths / star.size()))
+                        continue; // already about as good as this pass can make it
+                    if (ratioRule)
+                        for (int k = 0; k < star.size(); ++k) {
+                            const double p = sizeOf(star[k]), q = sizeOf(star[(k + 1) % star.size()]);
+                            ratioBefore.append(p > 0 && q > 0 ? std::max(p, q) / std::min(p, q) : 0.);
+                        }
+                    const double oldHeight = terrain ? heightOf(v) : 0;
+                    // Slope deviation of each star triangle before the move, read only when a
+                    // step leaves that triangle beyond the angle (NaN = not read yet).
+                    slopeBefore.fill(std::numeric_limits<double>::quiet_NaN(), star.size());
+                    bool kept = false;
+                    for (double step : {1., .5, .25}) {
+                        const Point q = old + (target - old) * step;
+                        m_pts[v] = q;
+                        bool ok = true;
+                        double after = 1e300, shapeAfter = 0;
+                        for (int k = 0; k < star.size() && ok; ++k) {
+                            const auto &T = m_tris[star[k]];
+                            const int i = edgeIndex(star[k], v);
+                            const Point &a = m_pts[T.v[(i + 1) % 3]], &b = m_pts[T.v[(i + 2) % 3]];
+                            const double area = .5 * orientPts(q, a, b);
+                            if (!(area > 0) || area < std::min(areaBefore[k], floorArea) ||
+                                dist2(q, a) < std::min(dist2(old, a), minEdge2) ||
+                                dist2(q, b) < std::min(dist2(old, b), minEdge2)) {
+                                ok = false;
+                                break;
+                            }
+                            after = std::min(after, sinSmallest(q, a, b));
+                            shapeAfter += shapeOf(q, a, b);
+                            if (opt.hAt) {
+                                const Point g = (q + a + b) / 3.0;
+                                const double h = opt.hAt(g.x(), g.y());
+                                if (h > 0 && area > kEquilateralArea * h * h)
+                                    ok = false;
+                            }
+                            const double cap = footprintCap(T);
+                            if (cap > 0 && area > cap * (1 + 1e-10))
+                                ok = false;
+                            if (ratioRule && ok) {
+                                const double outer = outerRatio(star[k]);
+                                if (outer > std::max(opt.maximumAdjacentRatio, outerBefore[k]))
+                                    ok = false;
+                                const double p = sizeOf(star[k]),
+                                             r = sizeOf(star[(k + 1) % star.size()]);
+                                if (p > 0 && r > 0 &&
+                                    std::max(p, r) / std::min(p, r) >
+                                        std::max(opt.maximumAdjacentRatio, ratioBefore[k]))
+                                    ok = false;
+                            }
+                        }
+                        if (!ok || !(after >= before * (1 - 1e-12)) ||
+                            !(shapeAfter > shapeBefore * (1 + 1e-9)))
+                            continue;
+                        if (terrain) {
+                            const double hq = opt.terrainElevationAt(q.x(), q.y());
+                            if (!std::isfinite(hq)) {
+                                ++rep.shapeRejectedTerrain;
+                                continue;
+                            }
+                            heights[v] = hq;
+                            // Slope match first (cheaper than the terrain bound). Refinement does
+                            // not look at slope, so a triangle may already be beyond the angle:
+                            // it must end within the angle or no worse than it was.
+                            for (int k = 0; k < star.size() && ok && slopeMatch; ++k) {
+                                const auto &T = m_tris[star[k]];
+                                Point xy[3];
+                                double z[3];
+                                for (int i = 0; i < 3; ++i) {
+                                    xy[i] = m_pts[T.v[i]];
+                                    z[i] = heightOf(T.v[i]);
+                                }
+                                const double after = opt.terrainSlope(xy, z);
+                                if (after <= opt.slopeMatchDegrees)
+                                    continue;
+                                if (std::isnan(slopeBefore[k])) {
+                                    for (int i = 0; i < 3; ++i)
+                                        if (T.v[i] == v) {
+                                            xy[i] = old;
+                                            z[i] = oldHeight;
+                                        }
+                                    const double before = opt.terrainSlope(xy, z);
+                                    slopeBefore[k] = before == before
+                                                         ? before
+                                                         : -std::numeric_limits<double>::infinity();
+                                }
+                                ok = after <= slopeBefore[k];
+                            }
+                            if (!ok) {
+                                ++rep.shapeRejectedSlope;
+                                heights[v] = oldHeight;
+                                continue;
+                            }
+                            for (int t : std::as_const(star)) {
+                                if (!ok)
+                                    break;
+                                const auto &T = m_tris[t];
+                                Point xy[3];
+                                double z[3];
+                                for (int k = 0; k < 3; ++k) {
+                                    xy[k] = m_pts[T.v[k]];
+                                    z[k] = heightOf(T.v[k]);
+                                }
+                                const double bound = opt.terrainErrorBound(xy, z),
+                                             allowed = toleranceFor(T);
+                                ok = std::isfinite(bound) && bound >= 0 && std::isfinite(allowed) &&
+                                     bound <= allowed;
+                            }
+                            if (!ok) {
+                                ++rep.shapeRejectedTerrain;
+                                heights[v] = oldHeight;
+                                continue;
+                            }
+                        }
+                        kept = true;
+                        break;
+                    }
+                    if (!kept) {
+                        m_pts[v] = old;
+                        if (terrain)
+                            heights[v] = oldHeight;
+                        continue;
+                    }
+                    ++rep.shapeMoves;
+                    // Without terrain a height cached by coarsening's flatness order is stale
+                    // now: mark it unsampled so the next reader samples the new place.
+                    if (!terrain && v < heights.size())
+                        heights[v] = std::numeric_limits<double>::infinity();
+                    for (int t : std::as_const(star))
+                        if (t < measured.size())
+                            measured[t] = Measured{};
+                }
+            }
+        }
     }
     // Independent pass over the final geometry: every live triangle is checked,
     // so a missed edge flip or a blocked terrain candidate cannot go unnoticed.

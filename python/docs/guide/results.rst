@@ -94,6 +94,21 @@ other fields explain the outcome.
      - Quadrilaterals: the largest length over width, and the largest length
        over the size bound at the cell (a quadrilateral's nominal size for the
        audit is its width). 0 without quadrilaterals.
+   * - ``near_equilateral_share``, ``median_smallest_angle``
+     - Triangles: the share whose three angles all lie within 60 ± 15 degrees,
+       and the median smallest angle in degrees. 0 without triangles.
+   * - ``near_rectangular_share``, ``largest_corner_deviation``
+     - Quadrilaterals: the share whose four corners all lie within 90 ± 10
+       degrees, and the largest corner departure from 90 degrees. 0 without
+       quadrilaterals.
+   * - ``slope_rejected``, ``slope_unknown``, ``largest_slope_deviation``, ``slope_within_share``
+     - With ``slope_match_degrees``: removals it refused, triangles whose
+       slope comparison is unknown, the largest angle between a triangle's
+       normal and the raster's at a node it covers, and the share of covered
+       nodes within the angle. The largest can exceed the angle where
+       refinement left a triangle that way. All 0 with slope match off.
+   * - ``shape_moves``
+     - Vertices moved by the shape pass.
    * - ``zones``
      - One ``dict`` per ``size_zones`` entry, in order: ``tag``,
        ``maximum_size``, ``cells`` that meet the zone, their ``largest_size``

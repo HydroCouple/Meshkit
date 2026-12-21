@@ -3316,6 +3316,9 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
         qo.terrainFinalCheck = m_refineHook.terrainFinalCheck;
         qo.smoothingPasses = m_opts.smoothingPasses;
         qo.coarsenPasses = m_opts.coarsenPasses;
+        qo.slopeMatchDegrees = m_opts.slopeMatchDegrees;
+        qo.terrainSlope = m_refineHook.terrainSlope;
+        qo.shapePasses = m_opts.shapePasses;
         qo.coarseningOrder=m_opts.coarseningOrder;
         qo.coarseningReferenceSize=m_opts.coarseningReferenceSize;
         qo.normalVerticalToXY=m_opts.normalVerticalToXY;
@@ -3326,7 +3329,7 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
         // requested region suppressed all coarsening when a triangular region
         // covered the domain (including global triangles-only mode).
         QVector<QVector<QPointF>> protectedRings;
-        if (qo.coarsenPasses > 0)
+        if (qo.coarsenPasses > 0 || qo.shapePasses > 0)
             for (int i = 0; i < m_quadReports.size(); ++i)
                 if (m_quadReports[i].resolved == QuadRegionMode::Mapped)
                     protectedRings.append(regionRings[i]);
@@ -3371,6 +3374,8 @@ MeshResult MeshGenerator::generateOnce(QPair<qint64, qint64> *leaked) const
         m_stats.coarsenBoundAccepts = rep.coarsenBoundAccepts;
         m_stats.coarsenExactQueries = rep.coarsenExactQueries;
         m_stats.coarsenSkippedTerrain = rep.coarsenSkippedTerrain;
+        m_stats.coarsenRejectedSlope = rep.coarsenRejectedSlope;
+        m_stats.shapeMoves = rep.shapeMoves;
         m_stats.coarsenSeconds = rep.coarsenSeconds;
         m_stats.sizeInserted = rep.sizeInsertions;
         m_stats.qualityInserted = rep.qualityInsertions;

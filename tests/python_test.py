@@ -197,6 +197,32 @@ class MeshKitTests(unittest.TestCase):
         strip["options"]["corridor_stations"]="sideways"
         with self.assertRaises(ValueError):meshkit.run(strip)
 
+    def test_slope_match_and_shape_pass(self):
+        # The native test's swale: 0.1 deep, about 4 wide along x = 50, on half-unit nodes.
+        y,x=np.mgrid[0:40.5:.5,0:100.5:.5]
+        data=dict(heights=.002*x+.001*y-.1*np.exp(-((x-50)/2)**2),origin=[0,0],spacing=[.5,.5])
+        def job(**extra):
+            options=dict(maximum_size=10.,minimum_target=1.,strict_sizing=False,coarsen_passes=3,
+                         terrain_tolerance=.03)
+            options.update(extra)
+            return meshkit.run(dict(points=np.array([[0.,0.],[100.,0.],[100.,40.],[0.,40.]]),
+                                    paths=[dict(vertices=[0,1,2,3],kind="outer",closed=True)],
+                                    options=options),raster=data).report
+        off,on,shaped=job(),job(slope_match_degrees=1.),job(shape_passes=3)
+        for report in (off,on,shaped):
+            self.assertTrue(report["complete"],report)
+        self.assertEqual((off["slope_rejected"],off["largest_slope_deviation"],off["shape_moves"]),(0,0.,0))
+        self.assertGreater(on["slope_rejected"],0)
+        self.assertLess(on["removed"],off["removed"])
+        self.assertGreater(on["slope_within_share"],.9)
+        self.assertEqual(on["resolved_options"]["slope_match_degrees"],1.)
+        self.assertGreater(shaped["shape_moves"],0)
+        self.assertGreater(shaped["near_equilateral_share"],off["near_equilateral_share"])
+        self.assertGreaterEqual(shaped["median_smallest_angle"],off["median_smallest_angle"])
+        self.assertEqual(shaped["terrain_conflicts"],0)
+        self.assertEqual((off["near_rectangular_share"],off["largest_corner_deviation"]),(0.,0.))
+        self.assertFalse(job(slope_match_degrees=50.)["complete"])
+        self.assertFalse(job(slope_match_degrees=1.,terrain_tolerance=0.)["complete"])
     def test_invalid_requests_are_explicit(self):
         r=request();r["options"]["misspelled"]=1
         with self.assertRaises(ValueError):meshkit.run(r)

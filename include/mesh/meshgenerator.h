@@ -120,6 +120,12 @@ struct RefineHook {
     std::function<double(const QPointF *, const double *, QPointF *)> terrainError;
     std::function<double(const QPointF *, const double *)>
         terrainErrorBound; ///< Certified residual and coverage for coarsening.
+    /*! Slope match (GenerationOptions::slopeMatchDegrees): the largest angle in degrees between
+     *  the triangle's normal (three XY corners, their heights) and the terrain reference's normal
+     *  at the reference samples it covers; NaN for unknown coverage. It may return any value up
+     *  to the slope match angle for a triangle within it (a certified bound), so it captures
+     *  that angle and the vertical-to-XY scale. Required when slope match is on. */
+    std::function<double(const QPointF *, const double *)> terrainSlope;
     /*! Ground elevation (Z units) at a mesh XY coordinate; non-finite = unknown. Feeds the
      *  per-vertex height cache of the terrain checks and, when set, the z of every output
      *  vertex (otherwise z stays 0). Null disables terrain refinement. */
@@ -174,6 +180,14 @@ struct GenerationOptions {
     int smoothingPasses = 0;
     bool diagnosticProvenance = false; ///< Review harness only; no effect on geometry.
     int coarsenPasses = 0; ///< Bounded attempts to remove unnecessary free vertices; 0 = off.
+    /*! Slope match for coarsening in degrees (ConstrainedDelaunay::QualityOptions::
+     *  slopeMatchDegrees); 0 = off. Needs terrain refinement and RefineHook::terrainSlope; without
+     *  the callback coarsening and the shape pass are skipped. */
+    double slopeMatchDegrees = 0;
+    /*! Passes of the final shape pass (QualityOptions::shapePasses): free vertices move toward
+     *  equilateral triangles where size, terrain tolerance and slope match still hold. 0 = off.
+     *  Mapped quad regions are protected as in coarsening. */
+    int shapePasses = 0;
     /*! Order in which coarsening visits free vertices: LegacyFlatness by star flatness;
      *  ResolutionAware by normal departure weighted by actual / target size, with
      *  RefineHook::footprintMaximumSize (or the maxArea size) as the target. Ordering only;
@@ -299,6 +313,11 @@ struct GenerationStats {
     /// True when terrain refinement was active without RefineHook::terrainErrorBound, so
     /// coarsening was skipped entirely.
     bool coarsenSkippedTerrain = false;
+    /** @var coarsenRejectedSlope
+     *  Removals refused by slope match.
+     *  @var shapeMoves
+     *  Vertex moves kept by the final shape pass. */
+    int coarsenRejectedSlope = 0, shapeMoves = 0;
     double coarsenSeconds = 0; ///< Wall-clock seconds spent in the coarsening stage.
     /** @var coarsenQueuePeak
      *  Largest number of entries the coarsening queue held. */

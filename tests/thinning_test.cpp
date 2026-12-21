@@ -26,7 +26,239 @@ class TestThinning : public QObject
         cdt.removeExterior();
         return true;
     }
+    // A swale 0.1 deep and about 4 wide along x = 10 in a flat 20 x 20 square, with a free
+    // vertex every unit. Its steepest side slope is 2.46 degrees.
+    static double swale(double x) { return -.1 * std::exp(-std::pow((x - 10) / 2, 2)); }
+    static double swaleSlope(double x) { return -2 * (x - 10) / 4 * swale(x); }
+    // Largest angle between a triangle's normal and the swale's normal at reference nodes every
+    // quarter unit that the triangle covers (heights scaled by s).
+    static double swaleDeviation(const QPointF *p, const double *z, double s = 1)
+    {
+        const QPointF ab = p[1] - p[0], ac = p[2] - p[0];
+        const double det = ab.x() * ac.y() - ab.y() * ac.x();
+        if (!(std::abs(det) > 0))
+            return std::numeric_limits<double>::quiet_NaN();
+        const double tx = ((z[1] - z[0]) * ac.y() - (z[2] - z[0]) * ab.y()) / det,
+                     ty = ((z[2] - z[0]) * ab.x() - (z[1] - z[0]) * ac.x()) / det;
+        double x0 = p[0].x(), x1 = x0, y0 = p[0].y(), y1 = y0;
+        for (int k = 1; k < 3; ++k) {
+            x0 = std::min(x0, p[k].x());
+            x1 = std::max(x1, p[k].x());
+            y0 = std::min(y0, p[k].y());
+            y1 = std::max(y1, p[k].y());
+        }
+        double worst = 0;
+        for (double y = std::ceil(y0 * 4 - 1e-9) / 4; y <= y1 + 1e-9; y += .25)
+            for (double x = std::ceil(x0 * 4 - 1e-9) / 4; x <= x1 + 1e-9; x += .25) {
+                double inside = 1;
+                for (int k = 0; k < 3; ++k) {
+                    const QPointF a = p[k], b = p[(k + 1) % 3];
+                    const double side = (b.x() - a.x()) * (y - a.y()) - (b.y() - a.y()) * (x - a.x());
+                    if (side * det < -1e-12)
+                        inside = 0;
+                }
+                if (!inside)
+                    continue;
+                const double gx = swaleSlope(x) / s;
+                const double dot = s * s * tx * gx + 1,
+                             n = std::sqrt((1 + s * s * (tx * tx + ty * ty)) * (1 + s * s * gx * gx));
+                worst = std::max(worst, std::acos(std::min(1., dot / n)) * 180 / M_PI);
+            }
+        return worst;
+    }
+    // Coarsens the swale grid with an elevation tolerance (0.15) larger than its depth; returns the
+    // report and, through the out arguments, the free vertices left within 3 of the swale's axis
+    // and the largest slope deviation of the result.
+    ConstrainedDelaunay::QualityReport coarsenSwale(ConstrainedDelaunay::QualityOptions o,
+                                                    int *kept = nullptr, double *largest = nullptr)
+    {
+        ConstrainedDelaunay cdt;
+        if (!build(cdt, 20))
+            return {};
+        QVector<int> free;
+        for (int y = 1; y < 20; ++y)
+            for (int x = 1; x < 20; ++x)
+                free.append(cdt.insertPoint({double(x), double(y)}));
+        o.minAngleDeg = 20;
+        o.coarsenPasses = 3;
+        o.hAt = [](double, double) { return 6.; };
+        o.terrainTolerance = .15;
+        o.terrainElevationAt = [](double x, double) { return swale(x); };
+        o.terrainError = [](const QPointF *p, const double *, QPointF *out) {
+            *out = (p[0] + p[1] + p[2]) / 3;
+            return 0.;
+        };
+        // Linear interpolation of swale(x) errs by at most |f''| dx^2 / 2 (|f''| <= 0.05), and
+        // never by more than the depth.
+        o.terrainErrorBound = [](const QPointF *p, const double *) {
+            const double x0 = std::min({p[0].x(), p[1].x(), p[2].x()}),
+                         x1 = std::max({p[0].x(), p[1].x(), p[2].x()});
+            return std::min(.025 * (x1 - x0) * (x1 - x0), .1);
+        };
+        const auto r = cdt.refineQuality(o);
+        if (kept) {
+            *kept = 0;
+            for (int v : free)
+                *kept += v >= 0 && cdt.isVertexActive(v) && std::abs(cdt.vertices()[v].x() - 10) <= 3;
+        }
+        if (largest) {
+            *largest = 0;
+            for (const auto &cell : cdt.triangles())
+                if (cell.alive) {
+                    QPointF xy[3];
+                    double z[3];
+                    for (int k = 0; k < 3; ++k) {
+                        xy[k] = cdt.vertices()[cell.v[k]];
+                        z[k] = swale(xy[k].x());
+                    }
+                    *largest = std::max(*largest, swaleDeviation(xy, z));
+                }
+        }
+        return r;
+    }
 private slots:
+    void slopeMatchKeepsAShallowSwaleThatElevationToleranceDrops()
+    {
+        int keptOff = 0, keptOn = 0;
+        double largestOff = 0, largestOn = 0;
+        const auto off = coarsenSwale({}, &keptOff, &largestOff);
+        ConstrainedDelaunay::QualityOptions o;
+        o.slopeMatchDegrees = 1;
+        o.terrainSlope = [](const QPointF *p, const double *z) { return swaleDeviation(p, z); };
+        const auto on = coarsenSwale(o, &keptOn, &largestOn);
+        qInfo("swale: off removed %d kept %d largest %.2f deg; on removed %d kept %d largest %.2f "
+              "deg, slope rejected %d",
+              off.coarsenRemoved, keptOff, largestOff, on.coarsenRemoved, keptOn, largestOn,
+              on.coarsenRejectedSlope);
+        QVERIFY(off.coarsenRemoved > 0);
+        QCOMPARE(off.coarsenRejectedSlope, 0);
+        QVERIFY(largestOff > 2);   // the swale's side flattened: about its 2.46 degree slope
+        QVERIFY(on.coarsenRejectedSlope > 0);
+        QVERIFY(keptOn > 2 * keptOff);
+        QVERIFY(largestOn < 2);    // the unit grid's own triangles deviate up to about 1.5
+        QVERIFY(largestOn < largestOff - 1);
+        QVERIFY(on.coarsenRemoved > 0); // flat ground away from the swale still thins
+    }
+    void slopeMatchRejectsUnknownCoverageAndNeedsItsCallback()
+    {
+        ConstrainedDelaunay::QualityOptions o;
+        o.slopeMatchDegrees = 2;
+        o.terrainSlope = [](const QPointF *, const double *) {
+            return std::numeric_limits<double>::quiet_NaN();
+        };
+        const auto unknown = coarsenSwale(o);
+        QCOMPARE(unknown.coarsenRemoved, 0);
+        QVERIFY(unknown.coarsenRejectedSlope > 0);
+        o.terrainSlope = nullptr;
+        o.shapePasses = 2;
+        const auto missing = coarsenSwale(o);
+        QVERIFY(missing.coarsenSkippedSlope);
+        QVERIFY(missing.shapeSkipped);
+        QCOMPARE(missing.coarsenRemoved, 0);
+        QCOMPARE(missing.shapeMoves, 0);
+    }
+    void shapePassMovesFreeVerticesTowardEquilateralWithinTerrain()
+    {
+        // A jittered grid over the swale; the shape pass must raise the near-equilateral share,
+        // keep every triangle within the terrain tolerance and slope match, and move no
+        // constraint vertex.
+        auto nearEquilateral = [](const ConstrainedDelaunay &cdt) {
+            int near = 0, all = 0;
+            for (const auto &cell : cdt.triangles())
+                if (cell.alive) {
+                    ++all;
+                    bool ok = true;
+                    for (int k = 0; k < 3; ++k) {
+                        const QPointF a = cdt.vertices()[cell.v[k]],
+                                      b = cdt.vertices()[cell.v[(k + 1) % 3]],
+                                      c = cdt.vertices()[cell.v[(k + 2) % 3]];
+                        const QPointF u = b - a, w = c - a;
+                        const double angle =
+                            std::atan2(std::abs(u.x() * w.y() - u.y() * w.x()),
+                                       u.x() * w.x() + u.y() * w.y()) * 180 / M_PI;
+                        ok &= angle >= 45 && angle <= 75;
+                    }
+                    near += ok;
+                }
+            return double(near) / std::max(all, 1);
+        };
+        double shares[2] = {};
+        for (int passes : {0, 3}) {
+            ConstrainedDelaunay cdt;
+            QVERIFY(build(cdt, 20));
+            QVector<QPointF> fixed = {{0, 0}, {20, 0}, {20, 20}, {0, 20}};
+            std::uint32_t seed = 12345;
+            auto jitter = [&] {
+                seed = seed * 1664525u + 1013904223u;
+                return (double(seed >> 8) / double(1u << 24) - .5) * .6;
+            };
+            for (int y = 1; y < 20; ++y)
+                for (int x = 1; x < 20; ++x)
+                    QVERIFY(cdt.insertPoint({x + jitter(), y + jitter()}) >= 0);
+            ConstrainedDelaunay::QualityOptions o;
+            o.minAngleDeg = 0;
+            o.hAt = [](double, double) { return 3.; };
+            o.shapePasses = passes;
+            o.terrainTolerance = .04;
+            o.terrainElevationAt = [](double x, double) { return swale(x); };
+            o.terrainErrorBound = [](const QPointF *p, const double *) {
+                const double x0 = std::min({p[0].x(), p[1].x(), p[2].x()}),
+                             x1 = std::max({p[0].x(), p[1].x(), p[2].x()});
+                return std::min(.025 * (x1 - x0) * (x1 - x0), .1);
+            };
+            // Refinement sees the same error as the bound, so every triangle meets the
+            // tolerance before the shape pass runs.
+            o.terrainError = [bound = o.terrainErrorBound](const QPointF *p, const double *z,
+                                                           QPointF *out) {
+                *out = (p[0] + p[1] + p[2]) / 3;
+                return bound(p, z);
+            };
+            o.slopeMatchDegrees = 3;
+            o.terrainSlope = [](const QPointF *p, const double *z) { return swaleDeviation(p, z); };
+            const auto r = cdt.refineQuality(o);
+            qInfo("shape pass %d: moves %d, rejected terrain %d slope %d", passes, r.shapeMoves,
+                  r.shapeRejectedTerrain, r.shapeRejectedSlope);
+            QVERIFY(!r.invalidPolicy);
+            QVERIFY(!r.shapeSkipped);
+            if (passes)
+                QVERIFY(r.shapeMoves > 0);
+            else
+                QCOMPARE(r.shapeMoves, 0);
+            // The corners stay put, and every side on the domain edge still lies on it, so no
+            // vertex on a constraint moved.
+            for (int k = 0; k < 4; ++k)
+                QCOMPARE(cdt.vertices()[k], fixed[k]);
+            auto onEdge = [](QPointF p) {
+                return p.x() == 0 || p.x() == 20 || p.y() == 0 || p.y() == 20;
+            };
+            for (const auto &cell : cdt.triangles())
+                if (cell.alive)
+                    for (int k = 0; k < 3; ++k)
+                        if (cell.adj[k] < 0) {
+                            QVERIFY(onEdge(cdt.vertices()[cell.v[(k + 1) % 3]]));
+                            QVERIFY(onEdge(cdt.vertices()[cell.v[(k + 2) % 3]]));
+                        }
+            const auto &heights = cdt.terrainElevations();
+            for (const auto &cell : cdt.triangles())
+                if (cell.alive) {
+                    QPointF xy[3];
+                    double z[3];
+                    for (int k = 0; k < 3; ++k) {
+                        xy[k] = cdt.vertices()[cell.v[k]];
+                        z[k] = swale(xy[k].x());
+                        // A moved vertex carries the height of its new place.
+                        if (cell.v[k] < heights.size() && std::isfinite(heights[cell.v[k]]))
+                            QVERIFY(std::abs(heights[cell.v[k]] - z[k]) < 1e-12);
+                    }
+                    QVERIFY(o.terrainErrorBound(xy, z) <= o.terrainTolerance * (1 + 1e-9) ||
+                            !passes);
+                    QVERIFY(swaleDeviation(xy, z) <= 3 + 1e-9 || !passes);
+                }
+            shares[passes ? 1 : 0] = nearEquilateral(cdt);
+            qInfo("shape pass %d: near-equilateral %.3f", passes, shares[passes ? 1 : 0]);
+        }
+        QVERIFY(shares[1] > shares[0] + .05);
+    }
     void toleranceScalingClampsAndDoesNotFollowOutputCells()
     {
         TerrainTolerancePolicy policy;

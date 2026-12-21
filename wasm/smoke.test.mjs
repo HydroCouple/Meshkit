@@ -537,3 +537,34 @@ test("cells arrive in Hilbert order unless hilbertOrder is false, and they are t
   assert.deepEqual(ordered.keys, generated.keys);
   assert.ok(ordered.distance < generated.distance / 4, generated.distance + " vs " + ordered.distance);
 });
+
+test("slope match and the shape pass cross the bridge: fewer removals on a swale, better shapes, refusals", async () => {
+  const mesh = await create();
+  // The native test's swale: 0.1 deep, about 4 wide along x = 50, on half-unit nodes over 100 by 40.
+  const columns = 201, rows = 81;
+  const heights = new Float64Array(columns * rows).map((_, k) => {
+    const x = (k % columns) / 2, y = Math.floor(k / columns) / 2;
+    return 0.002 * x + 0.001 * y - 0.1 * Math.exp(-(((x - 50) / 2) ** 2));
+  });
+  const request = {points: [0,0, 100,0, 100,40, 0,40], paths: [{kind:0,vertices:[0,1,2,3]}], maximumSize: 10,
+    raster: {columns, rows, x: 0, y: 0, dx: 0.5, dy: 0.5, heights},
+    options: {minimumTarget: 1, strictSizing: false, coarsenPasses: 3, terrainTolerance: 0.03}};
+  const off = mesh.runJob(request);
+  const on = mesh.runJob({...request, options: {...request.options, slopeMatchDegrees: 1}});
+  const shaped = mesh.runJob({...request, options: {...request.options, shapePasses: 3}});
+  assert.ok(off.ok && on.ok && shaped.ok, off.message + on.message + shaped.message);
+  assert.equal(off.report.slopeRejected, 0);
+  assert.equal(off.report.largestSlopeDeviation, 0);
+  assert.ok(on.report.slopeRejected > 0 && on.report.removed < off.report.removed);
+  assert.ok(on.report.largestSlopeDeviation > 0 && on.report.slopeWithinShare > 0.9);
+  assert.equal(on.report.resolvedOptions.slopeMatchDegrees, 1);
+  assert.ok(shaped.report.shapeMoves > 0 && off.report.shapeMoves === 0);
+  assert.ok(shaped.report.nearEquilateralShare > off.report.nearEquilateralShare,
+    off.report.nearEquilateralShare + " vs " + shaped.report.nearEquilateralShare);
+  assert.ok(shaped.report.medianSmallestAngle >= off.report.medianSmallestAngle);
+  assert.equal(shaped.report.terrainConflicts, 0);
+  assert.equal(shaped.report.resolvedOptions.shapePasses, 3);
+  assert.equal(mesh.runJob({...request, options: {...request.options, slopeMatchDegrees: 46}}).ok, false);
+  assert.equal(mesh.runJob({...request, options: {...request.options, slopeMatchDegrees: 1, terrainTolerance: 0}}).ok, false);
+  assert.equal(mesh.runJob({...request, options: {...request.options, shapePasses: 11}}).ok, false);
+});

@@ -89,6 +89,12 @@ export interface MeshRequest {
     /** Station placement of bank-pair strips: "arcFraction" (default, 0.3.3) or "midline" (cross lines perpendicular to the
      *  corridor midline, cells shortened in bends; the planning decision records the shaping). */
     corridorStations?: "arcFraction" | "midline";
+    /** Slope match for coarsening, degrees, 0..45; default 0 (off). A vertex is removed only if every new triangle's
+     *  normal is within this angle of the raster's normal at every node it covers. Needs terrainTolerance and a raster. */
+    slopeMatchDegrees?: number;
+    /** Final shape pass, 0..10 passes; default 0 (off). Free vertices move toward equilateral triangles where the size
+     *  bounds, the terrain tolerance and slope match still hold; no constraint vertex moves. */
+    shapePasses?: number;
     minimumTerrainLineLength?: number; // shortest terrain line piece kept, >= 0 (0: four floor sizes)
     /** The terrain tolerance rule: constant (default) or scaled with the footprint's target size (needs terrainTolerance). */
     terrainPolicy?: {mode?: "constant" | "targetSize"; referenceSize?: number; minimumTolerance?: number; maximumTolerance?: number};
@@ -142,6 +148,12 @@ export interface MeshReport {
   /** Quads: the largest length over width, and the largest length over the size bound at the cell (a quad's nominal size
    *  for the audit is its width; its length is only reported). 0 without quads. */
   largestQuadAspect: number; largestQuadLengthRatio: number;
+  /** Shape: share of triangles with all angles within 60 ± 15 degrees, median smallest triangle angle (degrees), share of
+   *  quads with all corners within 90 ± 10 degrees, and the largest quad corner departure from 90 degrees. */
+  nearEquilateralShare: number; medianSmallestAngle: number; nearRectangularShare: number; largestCornerDeviation: number;
+  /** Slope match: removals it refused, triangles with unknown coverage, the largest deviation (degrees) and the share of
+   *  covered raster nodes within the angle; all 0 with slopeMatchDegrees 0. shapeMoves: vertices moved by the shape pass. */
+  slopeRejected: number; slopeUnknown: number; largestSlopeDeviation: number; slopeWithinShare: number; shapeMoves: number;
   /** One entry per `sizeZones` entry, in order: the cells that meet the zone, the largest nominal size among them and how
    *  many exceed the zone's maximum. */
   zones: {tag: string; maximumSize: number; largestSize: number; cells: number; over: number}[];
@@ -152,7 +164,8 @@ export interface MeshReport {
   exampleCount: number;
   resolvedOptions: {maximumSize: number; minimumTarget: number; minimumEdge: number; minimumAngleDegrees: number;
     adjacentRatio: number; smoothingPasses: number; coarsenPasses: number; sizingRepairPasses: number;
-    strictSizing: boolean; terrainTolerance: number; latticeSpacing: number; terrainPolicy: "constant" | "targetSize"};
+    strictSizing: boolean; terrainTolerance: number; latticeSpacing: number; slopeMatchDegrees: number; shapePasses: number;
+    terrainPolicy: "constant" | "targetSize"};
 }
 export type MeshResult =
   | {ok: false; status: string; message: string; code?: string; report?: MeshReport}

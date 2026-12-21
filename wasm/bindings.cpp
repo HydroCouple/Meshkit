@@ -84,6 +84,7 @@ void applyOptions(meshkit::JobOptions& o, const val& options)
     o.latticeSpacing = finiteOption(options, "latticeSpacing", o.latticeSpacing);
     o.stripSizeScale = finiteOption(options, "stripSizeScale", o.stripSizeScale);
     o.stripAspect = finiteOption(options, "stripAspect", o.stripAspect);
+    o.slopeMatchDegrees = finiteOption(options, "slopeMatchDegrees", o.slopeMatchDegrees);
     const auto stations = stringOption(options, "corridorStations");
     if (stations == "midline") o.corridorStations = meshkit::CorridorStations::Midline;
     else if (stations == "arcFraction" || stations.empty()) o.corridorStations = meshkit::CorridorStations::ArcFraction;
@@ -102,6 +103,7 @@ void applyOptions(meshkit::JobOptions& o, const val& options)
     }
     o.smoothingPasses = intOption(options, "smoothingPasses", o.smoothingPasses, 0, 10);
     o.coarsenPasses = intOption(options, "coarsenPasses", o.coarsenPasses, 0, 10);
+    o.shapePasses = intOption(options, "shapePasses", o.shapePasses, 0, 10);
     o.sizingRepairPasses = intOption(options, "sizingRepairPasses", o.sizingRepairPasses, 0, 3);
     if (has(options, "repairInsertions"))
         o.repairInsertions = static_cast<std::uint32_t>(integer(options["repairInsertions"], 0, 4294967295.0, "repairInsertions"));
@@ -312,6 +314,15 @@ val reportObject(const meshkit::JobReport& r)
     out.set("largestTerrainRatio", r.largestTerrainRatio);
     out.set("largestQuadAspect", r.largestQuadAspect);
     out.set("largestQuadLengthRatio", r.largestQuadLengthRatio);
+    out.set("nearEquilateralShare", r.nearEquilateralShare);
+    out.set("medianSmallestAngle", r.medianSmallestAngle);
+    out.set("nearRectangularShare", r.nearRectangularShare);
+    out.set("largestCornerDeviation", r.largestCornerDeviation);
+    out.set("slopeRejected", double(r.slopeRejected));
+    out.set("slopeUnknown", double(r.slopeUnknown));
+    out.set("shapeMoves", double(r.shapeMoves));
+    out.set("largestSlopeDeviation", r.largestSlopeDeviation);
+    out.set("slopeWithinShare", r.slopeWithinShare);
     val zones = val::array();
     for (const auto& z : r.zones) {
         val e = val::object();
@@ -352,6 +363,8 @@ val reportObject(const meshkit::JobReport& r)
     resolved.set("strictSizing", o.strictSizing);
     resolved.set("terrainTolerance", o.terrainTolerance);
     resolved.set("latticeSpacing", o.latticeSpacing);
+    resolved.set("slopeMatchDegrees", o.slopeMatchDegrees);
+    resolved.set("shapePasses", o.shapePasses);
     resolved.set("terrainPolicy", std::string(o.terrainPolicy.mode == meshkit::TerrainToleranceMode::TargetSize ? "targetSize" : "constant"));
     out.set("resolvedOptions", resolved);
     return out;

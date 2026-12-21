@@ -2,11 +2,12 @@
 
 ## 0.4.0 — 2026-12-20
 
-Size zones, exact region caps and corridor cell shape, with fixes for the four
-problems a downstream river-channel mesher reported against 0.3.3 and the
-longitude/latitude note they asked for. Default options leave existing meshes
-unchanged, except that a quad region's spacing now caps only the cells that
-meet its ring rather than its bounding box.
+Size zones, exact region caps, corridor cell shape, slope match in coarsening
+and a final shape pass, with fixes for the four problems a downstream
+river-channel mesher reported against 0.3.3 and the longitude/latitude note
+they asked for. Default options leave existing meshes unchanged, except that a
+quad region's spacing now caps only the cells that meet its ring rather than
+its bounding box.
 
 Added (zones and shape):
 
@@ -50,6 +51,38 @@ Added (zones and shape):
   `quads_between_breaklines`, and WebAssembly quad-region fields `hAlong`,
   `hAcross`, `alongAngleDegrees`, `aspectMax` and `corners`, which the native
   API already had.
+
+Added (slope and shape):
+
+- `JobOptions::slopeMatchDegrees` (`slope_match_degrees`,
+  `slopeMatchDegrees`; 0 to 45, default 0 = off): coarsening removes a free
+  vertex only if every new triangle's normal lies within the angle of the
+  terrain's normal at every raster node it covers. Unknown coverage refuses
+  the removal. Vertical and horizontal units are reconciled from the metadata.
+  It needs a terrain tolerance and the new `Providers::terrainSlope`, which
+  `RasterSurface::providers()` sets from `RasterSurface::slope()`: a node
+  normal comparison that first tries a gradient-range pyramid (built once, on
+  first use) and scans the covered nodes only when that cannot certify.
+- `JobOptions::shapePasses` (`shape_passes`, `shapePasses`; 0 to 10, default
+  0): a final shape pass after terrain insertion, coarsening and sizing
+  repair. Each free vertex moves toward the mean of the apexes that would make
+  its triangles equilateral, its height read again at the new place; the move
+  is kept only if the smallest angle around it does not fall and the size
+  bounds, the certified terrain tolerance and slope match still hold. No
+  constraint, pin or patch vertex moves and no edge is flipped. With
+  coarsening on, removals that tie on flatness go first where they leave the
+  better smallest angle.
+- Report fields, always: `nearEquilateralShare` (triangles with all angles in
+  60 ± 15 degrees), `medianSmallestAngle`, `nearRectangularShare` (quads with
+  all corners in 90 ± 10 degrees) and `largestCornerDeviation`; with slope
+  match: `slopeRejected`, `slopeUnknown`, `largestSlopeDeviation` and
+  `slopeWithinShare`; and `shapeMoves`. Python and WebAssembly carry them in
+  their own spelling.
+- The CDT (`QualityOptions::slopeMatchDegrees`, `terrainSlope`,
+  `shapePasses`; `QualityReport::coarsenRejectedSlope`, `shapeMoves` and
+  their skip flags) and the Qt generator (`GenerationOptions::
+  slopeMatchDegrees`, `shapePasses`, `RefineHook::terrainSlope`) carry the
+  same rules.
 
 Fixed:
 

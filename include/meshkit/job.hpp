@@ -220,6 +220,33 @@ struct JobOptions {
      */
     CorridorStations corridorStations = CorridorStations::ArcFraction;
     /**
+     * @brief Slope match for coarsening, in degrees, finite in [0, 45]; default 0 (off). With a
+     * positive value a free vertex is removed only if every replacement triangle's normal lies
+     * within this angle of the reference surface normal at every reference sample it covers
+     * (Providers::terrainSlope; heights scaled to XY units by the metadata's vertical over
+     * horizontal metres), on top of the size, angle and terrain-tolerance tests. The elevation
+     * tolerance bounds how far the surface is off vertically; slope match bounds how far its
+     * direction is off. Unknown coverage rejects the removal. The final shape pass
+     * (#shapePasses) keeps it too. Needs a positive #terrainTolerance and
+     * Providers::terrainSlope (RasterSurface::providers() sets it). The report gives the
+     * removals it rejected and, over the delivered triangles, the largest deviation and the
+     * share of covered samples within the angle.
+     */
+    double slopeMatchDegrees = 0;
+    /**
+     * @brief Passes of the final shape pass, 0 to 10; default 0 (off). After terrain insertion,
+     * coarsening and sizing repair, each free vertex (inserted by refinement, on no constraint,
+     * not on the domain edge) moves toward the mean of the apexes that would make each of its
+     * triangles equilateral. Its height is sampled again at the new place, and the move is
+     * kept only if the smallest angle around it does not fall, the triangles around it come
+     * closer to equilateral, and each still meets the size bounds, the terrain tolerance
+     * (Providers::terrainBound) and slope match (where refinement left a triangle beyond the
+     * angle, the move must not make it worse); no constraint, pin or patch vertex moves.
+     * With coarsening, removals that tie on flatness also go first where the triangles left
+     * behind have the best smallest angle.
+     */
+    int shapePasses = 0;
+    /**
      * @brief Shortest terrain line piece kept (JobRequest::terrainLines), XY units, finite and
      * >= 0; 0 (default) means four floor sizes, as the desktop generator's terrainMinLineLength.
      * The desktop dialog passes the resolution's minimum break-line length, by default four
@@ -371,6 +398,26 @@ struct JobRequest {
     JobOptions options; ///< Meshing policy and limits.
 };
 /**
+ * @brief Answer of Providers::terrainSlope for one linear triangle (slope match).
+ *
+ * The reference samples are the reference surface's own sample points (for a RasterSurface,
+ * its nodes) that the triangle covers, edges included; each sample's normal comes from the
+ * surface around it. A triangle that covers no sample has samples 0 and largestDegrees 0.
+ */
+struct SlopeCheck {
+    /// False: coverage is unknown (a covered sample, or a neighbour its normal needs, has no
+    /// value, or the triangle leaves the surface), which slope match treats as a failure.
+    bool known = false;
+    /// True: a bound alone showed every covered sample within the limit; largestDegrees is that
+    /// bound (no more than the limit) and the counts are zero.
+    bool certified = false;
+    /// Largest angle in degrees between the triangle's normal and a covered sample's normal;
+    /// exact unless certified.
+    double largestDegrees = 0;
+    /// Covered samples, and of those the ones within the limit; zero when certified.
+    std::uint64_t samples = 0, within = 0;
+};
+/**
  * @brief Optional caller callbacks used by runJob(), plus the provider identity.
  *
  * runJob() copies this object and calls the callbacks synchronously on the calling thread.
@@ -407,6 +454,15 @@ struct Providers {
      * which tests a quad as two triangles and counts a nonfinite or negative result as unknown.
      */
     std::function<double(const Point2 *, const double *)> terrainBound;
+    /**
+     * @brief Slope comparison of the linear triangle over three XY corners with the given heights
+     * against the reference surface (JobOptions::slopeMatchDegrees). The third argument turns
+     * height differences into XY units (vertical over horizontal metres per unit); the fourth is
+     * the limit in degrees; with the fifth false the answer may be a certified bound (see
+     * SlopeCheck::certified), with it true it is exact with counts. Required when slope match is
+     * on.
+     */
+    std::function<SlopeCheck(const Point2 *, const double *, double, double, bool)> terrainSlope;
     /// Polled during the job; returning true stops it with RunStatus::Cancelled.
     std::function<bool()> cancelled;
     std::string identity; ///< Caller supplied dataset/provider version or fingerprint.
@@ -538,6 +594,41 @@ struct JobReport : OperationReport {
      * rectangle is not a size conflict; its length is reported here.
      */
     double largestQuadAspect = 0, largestQuadLengthRatio = 0;
+    /**
+     * @var nearEquilateralShare
+     * @brief Share of delivered triangles whose three angles all lie within 60 +- 15 degrees;
+     * 0 without triangles.
+     * @var medianSmallestAngle
+     * @brief Median over delivered triangles of the smallest angle, in degrees; 0 without
+     * triangles.
+     * @var nearRectangularShare
+     * @brief Share of delivered quads whose four corners all lie within 90 +- 10 degrees; 0
+     * without quads.
+     * @var largestCornerDeviation
+     * @brief Largest departure of a quad corner from 90 degrees, in degrees; 0 without quads.
+     */
+    double nearEquilateralShare = 0, medianSmallestAngle = 0, nearRectangularShare = 0,
+           largestCornerDeviation = 0;
+    /**
+     * @var slopeRejected
+     * @brief Removals refused by slope match (JobOptions::slopeMatchDegrees).
+     * @var slopeUnknown
+     * @brief Delivered triangles (outside fitTerrain-false patches) whose slope comparison is
+     * unknown; counted only with slope match on.
+     * @var shapeMoves
+     * @brief Vertices moved by the final shape pass (a vertex moved in two passes counts twice).
+     */
+    std::uint64_t slopeRejected = 0, slopeUnknown = 0, shapeMoves = 0;
+    /**
+     * @var largestSlopeDeviation
+     * @brief With slope match on: the largest angle, in degrees, between a delivered triangle's
+     * normal and the reference normal at a sample it covers. Refinement does not use slope, so
+     * this can exceed the slope match angle; it is a measure, not a conflict.
+     * @var slopeWithinShare
+     * @brief With slope match on: the share of covered reference samples within the slope match
+     * angle of their triangle; 0 when none was measured.
+     */
+    double largestSlopeDeviation = 0, slopeWithinShare = 0;
     /// One entry per JobRequest::sizeZones, in order: the cells that meet the zone.
     struct ZoneAudit {
         std::string tag;         ///< SizeZone::tag.
@@ -597,6 +688,13 @@ struct Capabilities {
      * @brief Streaming mesh file I/O is supported.
      */
     bool terrainProviders = true, coarsening = true, streamingIO = true;
+    /**
+     * @var slopeMatch
+     * @brief Slope match in coarsening (JobOptions::slopeMatchDegrees) is supported.
+     * @var shapePass
+     * @brief The final shape pass (JobOptions::shapePasses) is supported.
+     */
+    bool slopeMatch = true, shapePass = true;
 };
 /**
  * @brief Feature flags of this native build.

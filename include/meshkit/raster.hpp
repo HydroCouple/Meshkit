@@ -58,7 +58,10 @@ struct RasterQuery {
  */
 class RasterSurface
 {
+    struct SlopeIndex;
     std::shared_ptr<const RasterData> data_;
+    // Node gradient ranges for slope(), built on first use and shared by copies.
+    std::shared_ptr<SlopeIndex> slope_;
 
 public:
     /**
@@ -97,9 +100,32 @@ public:
      */
     RasterQuery query(const Point2 *triangle, const double *z) const;
     /**
+     * @brief Compare the plane through a triangle with this surface's slope at the nodes it covers.
+     *
+     * A node's normal comes from central differences of its neighbours (one-sided on the outer
+     * rows and columns); the angle is the one between that normal and the triangle's, with height
+     * differences multiplied by verticalToXY. Nodes on the triangle's edges count. Unless exact,
+     * the node gradient ranges over the triangle's bounding range (a min/max pyramid of 8 x 8 node
+     * blocks, built on first use and shared by copies) are tried first: when every gradient in
+     * that range lies within limitDegrees the answer is certified without visiting a node.
+     * Otherwise, or when exact, every covered node is visited, row span by row span.
+     * @param[in] triangle Three borrowed XY corners, either orientation; not retained.
+     * @param[in] z Three borrowed corner elevations in Z units, in the same order.
+     * @param[in] verticalToXY Positive finite factor turning height differences into XY units.
+     * @param[in] limitDegrees Angle counted as within (and the certification limit).
+     * @param[in] exact True to skip the bound and always count the nodes.
+     * @return Not known when an input is nonfinite or the triangle is degenerate, its bounding
+     * box leaves the node extent widened by one spacing, or a covered node or a neighbour its
+     * normal needs is NaN. Throws native_detail::Stop (code `raster_work_limit`) when a scan would
+     * visit more than RasterData::maximumCellsPerQuery nodes.
+     */
+    SlopeCheck slope(const Point2 *triangle, const double *z, double verticalToXY,
+                     double limitDegrees, bool exact = false) const;
+    /**
      * @brief Package this surface as job terrain providers.
      *
-     * Sets elevation, terrainWitness and terrainBound; maximumSize and cancelled stay empty.
+     * Sets elevation, terrainWitness, terrainBound and terrainSlope (slope()); maximumSize and
+     * cancelled stay empty.
      * Each callback holds its own copy of this surface, so it remains usable after this object
      * is destroyed. terrainWitness and terrainBound return query()'s bound (writing the witness
      * through a non-null point argument) or NaN when the query is not valid. When it is
