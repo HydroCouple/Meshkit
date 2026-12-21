@@ -278,13 +278,6 @@ struct JobOptions {
     Limits limits; ///< Resource caps of the job.
 };
 /**
- * @brief Complete input of runJob(): source geometry, optional attributes, sizing inputs,
- * metadata and options.
- *
- * runJob() only reads it. Coordinates are XY plane units of one Cartesian frame. Each
- * optional per-point array is either empty or exactly as long as #points.
- */
-/**
  * @brief A size zone: a polygon whose cells may be no larger than maximumSize (JobRequest::sizeZones).
  */
 struct SizeZone {
@@ -293,6 +286,13 @@ struct SizeZone {
     double maximumSize = 0;            ///< Largest nominal cell size inside, XY units; > 0 and finite.
     std::string tag;                   ///< Name copied to JobReport::zones; may be empty.
 };
+/**
+ * @brief Complete input of runJob(): source geometry, optional attributes, sizing inputs,
+ * metadata and options.
+ *
+ * runJob() only reads it. Coordinates are XY plane units of one Cartesian frame. Each
+ * optional per-point array is either empty or exactly as long as #points.
+ */
 struct JobRequest {
     /**
      * @brief Mandatory source points: at least three, at most Limits::maxVertices. A point outside

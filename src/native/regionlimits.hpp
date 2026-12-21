@@ -94,6 +94,7 @@ public:
      * @brief Call f(index, cap) for every indexed ring the footprint meets.
      * @param[in] bounds Footprint box in XY units; touching counts, a zero-size box is a point.
      * @param[in,out] work Budget charged per visited node and exact test.
+     * @param[in] f Called as f(int index, double cap) for each ring met.
      */
     template <class F> void visit(const Box2 &bounds, Work &work, F &&f) const
     {
