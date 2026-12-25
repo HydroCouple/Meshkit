@@ -428,7 +428,8 @@ public:
      * success. No pointer retained.
      * @return True when checked read succeeds and no guarded rows are found; false with
      * path/section/line diagnostic otherwise. Rejects recognized indexed velocity, quality,
-     * groundwater and snow assignments, including tag scopes needing remapping.
+     * groundwater and snow assignments, and subcatchment runoff rows that name a cell, including
+     * tag scopes needing remapping.
      * Global/XY/AUTO/wildcard cases are retained where recognized. Unknown sections/syntax are
      * not exhaustively validated. No file/engine changes or retained handles.
      *

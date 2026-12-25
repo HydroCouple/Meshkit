@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Replacing a mesh is refused when a `[2D_SUBCATCHMENT_CELL_MAP]` row names a
+  cell, as it already was for other rows tied to cells. Those rows kept their
+  old cell indices, so a roof's runoff could land on the wrong cells with no
+  message. Rows with the subcatchment alone find their cells again and pass.
+
 ## 0.4.1 — 2026-12-21
 
 Documentation, process and one reporting fix; meshes and the native API are

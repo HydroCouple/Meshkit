@@ -115,6 +115,27 @@ int main(int argc, char **argv)
             "an attribute patch must not duplicate the section");
     patchedFile.close();
 
+    // Roof runoff rows name cells of the old mesh. Only the row with the subcatchment alone,
+    // which finds the cells around its building again, survives a topology replacement.
+    const auto roofPath = dir.filePath("roofs.inp");
+    const auto roofGuard = [&](const QByteArray &rows, QString *why) {
+        QFile roofFile(roofPath);
+        require(roofFile.open(QIODevice::WriteOnly), "roof file must open");
+        roofFile.write("[SUBCATCHMENTS]\nR1 G1 * 1 100 20 1 0\n\n[2D_SUBCATCHMENT_CELL_MAP]\n"
+                       ";;SUBCATCH CELL FRACTION\n" + rows);
+        roofFile.close();
+        return mesh::InpMeshWriter::validateTopologyReplacement(roofPath, why);
+    };
+    QString roofError;
+    require(roofGuard("R1\n\"Roof 2\" ; automatic\n", &roofError), qPrintable(roofError));
+    for (const QByteArray rows : {"R1 4\n", "R1 4 0.5\nR1 5 0.5\n", "R1 bank\n",
+                                  "R2\n\"Roof 1\" 4 1\n"}) {
+        roofError.clear();
+        require(!roofGuard(rows, &roofError), "chosen roof cells must block a new topology");
+        require(roofError.contains("[2D_SUBCATCHMENT_CELL_MAP] at line"),
+                "the refusal must name the section and line");
+    }
+
     const auto smsPath = dir.filePath("streamed.2dm");
     QFile smsFile(smsPath); require(smsFile.open(QIODevice::WriteOnly), "SMS fixture open");
     smsFile.write("MESH2D\nE3T 8 10 20 30 earth\nND 10 0 0 1\nND 20 2 0 2\nND 30 0 2 3\nNS 10 -20\nUNSUPPORTED data\n");smsFile.close();

@@ -880,14 +880,14 @@ ReadResult readInp(const QString &inpPath)
  * before token parsing.
  * @param[in] path Borrowed diagnostic label, unchanged; no file access.
  * @return Empty when no guarded assignment is found, otherwise owned path/section/one-based-line
- * diagnostic. Checks known indexed velocity/quality/groundwater/snow rows and specific
- * CELL/TAG/non-AUTO scopes; global/XY/AUTO/wildcard settings survive where recognized. Unknown
- * grammar is not certified. Allocates lines/tokens; no file/mesh/engine mutation or retained
- * source references.
+ * diagnostic. Checks known indexed velocity/quality/groundwater/snow rows, subcatchment rows that
+ * name a cell, and specific CELL/TAG/non-AUTO scopes; global/XY/AUTO/wildcard settings survive
+ * where recognized. Unknown grammar is not certified. Allocates lines/tokens; no file/mesh/engine
+ * mutation or retained source references.
  */
 QString topologyReplacementError(const QString &text, const QString &path)
 {
-    // Mirrors scoped authoring in SectionHandlers2D, SubsurfaceSections,
+    // Mirrors scoped authoring in SectionHandlers2D, SubcatchCells, SubsurfaceSections,
     // GwTransportSections and SurfaceQuality2D. Global settings remain valid;
     // CELL/EDGE indices and TAG membership require a remapping contract.
     static const QSet<QString> scopedSections = {
@@ -916,7 +916,8 @@ QString topologyReplacementError(const QString &text, const QString &path)
         const bool node = section == QStringLiteral("[2D_AQUIFER_NODE]");
         const bool source = section == QStringLiteral("[GW_SOURCES]");
         const bool snowDefault = section == QStringLiteral("[2D_SNOW_DEFAULTS]");
-        if (!scopeRelevant && !indexed && !node && !source && !snowDefault)
+        const bool roof = section == QStringLiteral("[2D_SUBCATCHMENT_CELL_MAP]");
+        if (!scopeRelevant && !indexed && !node && !source && !snowDefault && !roof)
             continue;
         QStringList tokens;
         auto matches = tokenPattern.globalMatch(line);
@@ -935,6 +936,8 @@ QString topologyReplacementError(const QString &text, const QString &path)
             (scopeRelevant &&
              (first == QStringLiteral("CELL") || first == QStringLiteral("TAG"))) ||
             (node && second != QStringLiteral("AUTO")) ||
+            // A subcatchment alone finds its cells on any mesh; a named cell does not.
+            (roof && tokens.size() > 1) ||
             (source && (second == QStringLiteral("CELL") || second == QStringLiteral("TAG")))) {
             return QStringLiteral(
                        "Cannot replace mesh topology in %1: %2 at line %3 requires cell, edge, "
