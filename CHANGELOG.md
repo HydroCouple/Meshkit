@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 — 2026-12-25
+
+One fix; meshes and the native API are unchanged from 0.4.1.
 
 - Replacing a mesh is refused when a `[2D_SUBCATCHMENT_CELL_MAP]` row names a
   cell, as it already was for other rows tied to cells. Those rows kept their
