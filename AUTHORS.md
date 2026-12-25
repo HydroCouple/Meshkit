@@ -4,13 +4,14 @@ MeshKit began as the meshing code of the OpenSWMM GUI and became a standalone
 library in 2026 (see [PROVENANCE.md](./PROVENANCE.md)). It is developed and
 maintained by the contributors listed below.
 
-## Project Lead
+## Architect and Director
 
 - **Caleb Buahin** [@cbuahin](https://github.com/cbuahin) ([ORCID 0000-0002-9859-2264](https://orcid.org/0000-0002-9859-2264)) — Author and maintainer of MeshKit: constrained Delaunay triangulation and refinement, mixed triangle/quadrilateral planning and mapped patches, size fields and terrain certificates, constraint audits, the MKB and SMS 2DM codecs, the Qt adapters, the Python bindings, the command-line tool, and the tests.
 
 ## Contributors
 
-No contributions from outside the project lead have been merged to date. Contributors
+No contributions from anyone other than the Architect and Director have been merged
+to date. Contributors
 whose work is incorporated into MeshKit will be recognized here with their name,
 affiliation (if any), and the scope of their contribution, per
 [CONTRIBUTING.md §5](./CONTRIBUTING.md#5-author-acknowledgment).
