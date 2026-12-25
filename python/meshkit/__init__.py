@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qt-free mixed meshing with native terrain, read-only buffers and bounded jobs."""
-from ._meshkit import (MeshResult, capabilities, make_bank_pair_patch, make_swept_patch,
-                       prepare_sources, read, start, write)
+from ._meshkit import (MeshResult, capabilities, join_corridors, make_bank_pair_patch,
+                       make_swept_patch, prepare_sources, read, start, write)
 __version__ = "0.4.1"
 
 def run(request, *, raster=None, provider_identity="", progress=None, poll_interval=0.1):

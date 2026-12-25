@@ -40,6 +40,8 @@ Corridor patches
 
 .. autofunction:: meshkit.make_bank_pair_patch
 
+.. autofunction:: meshkit.join_corridors
+
 Files
 -----
 

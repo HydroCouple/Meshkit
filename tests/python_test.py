@@ -200,6 +200,31 @@ class MeshKitTests(unittest.TestCase):
         strip["options"]["corridor_stations"]="sideways"
         with self.assertRaises(ValueError):meshkit.run(strip)
 
+    def test_join_corridors(self):
+        river=meshkit.make_swept_patch(dict(centreline=[[0,0],[300,0]],width=24.,across=4,along=20.))
+        creek=meshkit.make_swept_patch(dict(centreline=[[200,140],[150,15]],width=12.,across=2,along=15.))
+        self.assertTrue(river["fit_terrain"])
+        creek["fit_terrain"]=False
+        joined=meshkit.join_corridors(dict(main=river,across=4,branches=[dict(patch=creek,across=2)]))
+        self.assertTrue(joined["ok"],joined)
+        joint,branch=joined["joints"][0],joined["branches"][0]
+        self.assertTrue(joint["joined"],joint)
+        self.assertFalse(branch["fit_terrain"])
+        self.assertEqual([joined["main"]["xy"][v] for v in joint["main_vertices"]],
+                         [branch["xy"][v] for v in joint["branch_vertices"]])
+        request=dict(points=np.array([[-80.,-200.],[380.,-200.],[380.,200.],[-80.,200.]]),
+                     paths=[dict(vertices=[0,1,2,3],kind="outer",closed=True)],
+                     options=dict(cells="mixed",maximum_size=40.,minimum_target=4.,strict_sizing=False),
+                     fixed_patches=[joined["main"],branch])
+        report=meshkit.run(request).report
+        self.assertTrue(report["complete"],report)
+        self.assertEqual(report["quads"],len(joined["main"]["quads"])+len(branch["quads"]))
+        far=meshkit.join_corridors(dict(main=river,across=4,reach=1.,branches=[dict(patch=creek,across=2)]))
+        self.assertFalse(far["joints"][0]["joined"])
+        self.assertIn("reach",far["joints"][0]["reason"])
+        self.assertFalse(meshkit.join_corridors(dict(main=river,across=3,branches=[]))["ok"])
+        with self.assertRaises(ValueError):meshkit.join_corridors(dict(main=river,across=4,branches=[],width=2))
+
     def test_slope_match_and_shape_pass(self):
         # The native test's swale: 0.1 deep, about 4 wide along x = 50, on half-unit nodes.
         y,x=np.mgrid[0:40.5:.5,0:100.5:.5]

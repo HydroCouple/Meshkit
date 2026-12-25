@@ -325,6 +325,41 @@ def make_bank_pair_patch(spec: Mapping[str, Any]) -> dict[str, Any]:
         ``spec`` has an unknown key or a value of the wrong type.
     """
 
+def join_corridors(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Run the quads of side corridors into the quads of the corridor they meet.
+
+    Stations are added to the main corridor wherever a branch meets its side, and
+    the branch's last rows turn to lie along it, so the two patches share vertices
+    there and no triangles are needed between them. A branch may stop a little
+    short of the main corridor or be drawn into it; two nearly opposite one another
+    share one set of stations. Join a network from its trunk outward.
+
+    Parameters
+    ----------
+    spec
+        ``main`` (a patch from :func:`make_swept_patch`, :func:`make_bank_pair_patch`
+        or this function), ``across`` (its cells across), ``branches`` (rows of
+        ``patch`` and ``across``), ``reach`` (how far short of the main corridor a
+        branch may stop; default 0, the branch's own width),
+        ``minimum_angle_degrees`` (smallest corner of any cell made here, default
+        30) and ``widest_mouth_degrees`` (a branch opens no wider than if it met at
+        this angle, default 40).
+
+    Returns
+    -------
+    dict
+        ``ok`` (True), ``main`` and ``branches`` (patches for a job's
+        ``fixed_patches``) and ``joints``, one per branch: ``joined``, ``reason``
+        (why a branch was returned as given), ``bent``, ``cut_back``, ``extended``,
+        ``main_vertices`` and ``branch_vertices`` (the shared vertices in each
+        patch, in the same order); or ``ok`` (False) and ``message``.
+
+    Raises
+    ------
+    ValueError
+        ``spec`` has an unknown key or a value of the wrong type.
+    """
+
 def capabilities() -> dict[str, Any]:
     """Describe this build.
 

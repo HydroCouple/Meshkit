@@ -537,3 +537,19 @@ functions, which return the ``dict`` a fixed patch takes (``xy``, ``quads``,
   result carries ``shaping``: ``stations``, ``turn_limited``,
   ``deviation_limited``, ``requested_along``, ``shortest_along``,
   ``mean_aspect`` and ``largest_turn_degrees``.
+
+Where one corridor ends at another (a tributary, a side street),
+:func:`meshkit.join_corridors` runs its quads into the other's: it takes ``main``
+and ``across``, and ``branches`` (rows of ``patch`` and ``across``), and returns
+the patches sharing vertices at each joint, ready for ``fixed_patches``. A branch
+that cannot be joined comes back as given, and its entry in ``joints`` says why:
+
+.. code-block:: python
+
+   river = meshkit.make_swept_patch(
+       dict(centreline=[[0, 0], [300, 0]], width=24, across=4, along=20))
+   creek = meshkit.make_swept_patch(
+       dict(centreline=[[200, 140], [150, 15]], width=12, across=2, along=15))
+   joined = meshkit.join_corridors(
+       dict(main=river, across=4, branches=[dict(patch=creek, across=2)]))
+   request["fixed_patches"] = [joined["main"], *joined["branches"]]

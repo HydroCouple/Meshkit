@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include "meshkit/corridorjoin.hpp"
 #include "meshkit/job.hpp"
 #include "meshkit/io.hpp"
 #include "meshkit/raster.hpp"
@@ -461,6 +462,7 @@ PyObject *patchDict(const plan::PatchMesh &pm, const plan::BankPairShaping *shap
     }
     checked(PyDict_SetItemString(d.p, "boundary", boundary.p) == 0);
     put(d.p, "tag", PyUnicode_FromString(std::string(pm.tag).c_str()));
+    put(d.p, "fit_terrain", PyBool_FromLong(pm.fitTerrain));
     if (shaping)
         put(d.p, "shaping",
             Py_BuildValue("{s:i,s:i,s:i,s:d,s:d,s:d,s:d}", "stations", shaping->stations,
@@ -536,6 +538,78 @@ PyObject *makeBankPairPatch(PyObject *, PyObject *args, PyObject *kw)
         if (!error.empty())
             return patchFailure(error);
         return patchDict(pm, &shaping);
+    } catch (const PythonError &) {
+        return nullptr;
+    } catch (const std::exception &e) {
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+        return nullptr;
+    }
+}
+PyObject *intList(const plan::Vector<int> &values)
+{
+    Ref list(PyList_New(0));
+    for (int v : values) {
+        Ref item(PyLong_FromLong(v));
+        checked(item.p && PyList_Append(list.p, item.p) == 0);
+    }
+    return list.release();
+}
+PyObject *joinCorridors(PyObject *, PyObject *args, PyObject *kw)
+{
+    PyObject *spec;
+    static const char *names[] = {"spec", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "O", const_cast<char **>(names), &spec))
+        return nullptr;
+    try {
+        keys(spec, {"main", "across", "branches", "reach", "minimum_angle_degrees",
+                    "widest_mouth_degrees"});
+        auto main = field(spec, "main"), rows = field(spec, "branches");
+        if (!main || !rows)
+            invalid("Joining corridors needs main, across and branches.");
+        int across = 0;
+        INT(spec, "across", across);
+        plan::Vector<plan::CorridorBranch> branches;
+        each(rows, [&](PyObject *row) {
+            keys(row, {"patch", "across"});
+            auto patch = field(row, "patch");
+            if (!patch)
+                invalid("A branch needs patch and across.");
+            plan::CorridorBranch b;
+            b.patch = patchMesh(patch);
+            INT(row, "across", b.across);
+            branches.append(b);
+        });
+        plan::CorridorJoinOptions o;
+        REAL(spec, "reach", o.reach);
+        REAL(spec, "minimum_angle_degrees", o.minimumAngleDegrees);
+        REAL(spec, "widest_mouth_degrees", o.widestMouthDegrees);
+        plan::Text error;
+        const auto joined = plan::joinCorridors(patchMesh(main), across, branches, o, &error);
+        if (!error.empty())
+            return patchFailure(error);
+        Ref d(PyDict_New());
+        checked(d.p != nullptr);
+        put(d.p, "ok", PyBool_FromLong(1));
+        put(d.p, "main", patchDict(joined.main, nullptr));
+        Ref patches(PyList_New(0)), joints(PyList_New(0));
+        for (int k = 0; k < joined.joints.size(); ++k) {
+            const auto &j = joined.joints[k];
+            Ref patch(patchDict(joined.branches[k], nullptr));
+            checked(patch.p && PyList_Append(patches.p, patch.p) == 0);
+            Ref row(PyDict_New());
+            checked(row.p != nullptr);
+            put(row.p, "joined", PyBool_FromLong(j.joined));
+            put(row.p, "reason", PyUnicode_FromString(j.reason.c_str()));
+            put(row.p, "bent", PyBool_FromLong(j.bent));
+            put(row.p, "cut_back", PyFloat_FromDouble(j.cutBack));
+            put(row.p, "extended", PyFloat_FromDouble(j.extended));
+            put(row.p, "main_vertices", intList(j.mainVertices));
+            put(row.p, "branch_vertices", intList(j.branchVertices));
+            checked(PyList_Append(joints.p, row.p) == 0);
+        }
+        checked(PyDict_SetItemString(d.p, "branches", patches.p) == 0);
+        checked(PyDict_SetItemString(d.p, "joints", joints.p) == 0);
+        return d.release();
     } catch (const PythonError &) {
         return nullptr;
     } catch (const std::exception &e) {
@@ -1579,6 +1653,8 @@ PyMethodDef methods[] = {
      METH_VARARGS | METH_KEYWORDS, nullptr},
     {"make_bank_pair_patch", reinterpret_cast<PyCFunction>(makeBankPairPatch),
      METH_VARARGS | METH_KEYWORDS, nullptr},
+    {"join_corridors", reinterpret_cast<PyCFunction>(joinCorridors), METH_VARARGS | METH_KEYWORDS,
+     nullptr},
     {"capabilities", capabilities, METH_NOARGS, nullptr},
     {nullptr}};
 PyModuleDef module = {PyModuleDef_HEAD_INIT, "_meshkit",

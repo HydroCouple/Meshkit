@@ -10,11 +10,11 @@ maintained by the contributors listed below.
 
 ## Contributors
 
-No contributions from anyone other than the Architect and Director have been merged
-to date. Contributors
-whose work is incorporated into MeshKit will be recognized here with their name,
+Contributors whose work is incorporated into MeshKit are recognized here with their name,
 affiliation (if any), and the scope of their contribution, per
 [CONTRIBUTING.md §5](./CONTRIBUTING.md#5-author-acknowledgment).
+
+- **Scott Jeffers** [@scott-jeffers](https://github.com/scott-jeffers) — Corridor joints: side corridors whose quads run into the quads of the corridor they meet (`plan::joinCorridors`, `join_corridors`).
 
 If you believe your contribution has been omitted or mis-described, please open an issue
 or contact the Technical Manager directly.
