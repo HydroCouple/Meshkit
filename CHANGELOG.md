@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+Added:
+
+- `plan::joinCorridors` (`meshkit/corridorjoin.hpp`; Python `join_corridors`):
+  runs the quads of side corridors (tributaries, ditches, side streets) into the
+  quads of the corridor they meet. The main corridor gains stations where a
+  branch opens onto its side, the branch's last rows turn to lie along that side
+  (on curves where a straight turn would be too sharp), and the patches returned
+  share vertices exactly, for `fixedPatches`. Branches nearly opposite one
+  another share one set of stations. A branch that cannot be joined within the
+  limits comes back as given with the reason. Existing requests produce the same
+  meshes.
+
+Fixed:
+
+- Python `make_swept_patch` and `make_bank_pair_patch` return `fit_terrain`, as
+  documented.
+
 ## 0.4.1 — 2026-12-21
 
 Documentation, process and one reporting fix; meshes and the native API are
